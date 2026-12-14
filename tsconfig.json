@@ -17,5 +17,5 @@
     "noUncheckedSideEffectImports": true,
     "skipLibCheck": true
   },
-  "include": ["src", "tests", "tsdown.config.ts", "vitest.config.ts", "eslint.config.mjs"]
+  "include": ["src", "tests", "tsdown.config.ts", "vitest.config.ts", "vitest.gpu.config.ts", "eslint.config.mjs"]
 }
