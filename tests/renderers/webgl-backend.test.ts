@@ -107,8 +107,15 @@ function createMockWebGL2Context() {
     clearColor: vi.fn(),
     clear: vi.fn(),
     enable: vi.fn(),
+    disable: vi.fn(),
     blendEquation: vi.fn(),
     blendFuncSeparate: vi.fn(),
+    createFramebuffer: vi.fn(() => ({})),
+    bindFramebuffer: vi.fn(),
+    framebufferTexture2D: vi.fn(),
+    deleteFramebuffer: vi.fn(),
+    FRAMEBUFFER: 0x8d40,
+    COLOR_ATTACHMENT0: 0x8ce0,
     drawElements: vi.fn((_mode: number, count: number) => drawElementsCalls.push(count)),
   };
 
@@ -652,6 +659,82 @@ describe('WebGLBackend', () => {
     expect(mock.texImageCalls.length).toBe(uploadsAfterFirst);
 
     backend.dispose();
+    assets.clear();
+  });
+
+  it('lazily allocates ping-pong FBOs only when overlay blendMode is present, resizes cleanly, and cleans up on dispose', async () => {
+    const mock = createMockWebGL2Context();
+    const assets = new AssetStore();
+    const registry = new NodeTypeRegistry();
+    const normalRect = createDefaultShapeNode('rect', {
+      id: 'gl-norm',
+      width: 100,
+      height: 100,
+      fill: { kind: 'solid', color: '#808080' },
+      blendMode: 'normal',
+    });
+    const overlayRect = createDefaultShapeNode('rect', {
+      id: 'gl-ov',
+      x: 20,
+      y: 20,
+      width: 60,
+      height: 60,
+      fill: { kind: 'solid', color: '#ff0000' },
+      blendMode: 'overlay',
+    });
+
+    const backend = createWebGLBackend();
+    await backend.init(mock.canvas, assets, registry);
+
+    const makeFrame = (
+      visibleNodes: typeof normalRect[],
+      width = 200,
+      height = 200,
+    ): RenderFrame => ({
+      doc: createDefaultDocumentState({ nodes: visibleNodes }),
+      visibleNodes,
+      viewport: {
+        zoom: 1,
+        panX: 0,
+        panY: 0,
+        matrix: [1, 0, 0, 1, 0, 0],
+        inverse: [1, 0, 0, 1, 0, 0],
+      },
+      width,
+      height,
+      dpr: 1,
+      overlaysBefore: [],
+      overlaysAfter: [],
+      marqueeRect: null,
+      selectionOverlay: null,
+    });
+
+    // Normal frame: zero FBOs created
+    backend.renderFrame(makeFrame([normalRect]));
+    expect(mock.gl.createFramebuffer).not.toHaveBeenCalled();
+
+    // Overlay frame: creates 3 FBOs and 3 offscreen textures
+    const texBeforeOverlay = mock.gl.createTexture.mock.calls.length;
+    backend.renderFrame(makeFrame([normalRect, overlayRect]));
+    expect(mock.gl.createFramebuffer).toHaveBeenCalledTimes(3);
+    expect(mock.gl.createTexture.mock.calls.length).toBe(texBeforeOverlay + 3);
+
+    // Same size second frame: reuses FBOs
+    backend.renderFrame(makeFrame([normalRect, overlayRect]));
+    expect(mock.gl.createFramebuffer).toHaveBeenCalledTimes(3);
+
+    // Resizing deletes old FBOs/textures and allocates new ones
+    const delTexBeforeResize = mock.deletedTextures.length;
+    backend.renderFrame(makeFrame([normalRect, overlayRect], 320, 240));
+    expect(mock.gl.deleteFramebuffer).toHaveBeenCalledTimes(3);
+    expect(mock.deletedTextures.length).toBe(delTexBeforeResize + 3);
+    expect(mock.gl.createFramebuffer).toHaveBeenCalledTimes(6);
+
+    // Dispose cleans up active FBOs and offscreen textures
+    const delTexBeforeDispose = mock.deletedTextures.length;
+    backend.dispose();
+    expect(mock.gl.deleteFramebuffer).toHaveBeenCalledTimes(6);
+    expect(mock.deletedTextures.length).toBeGreaterThanOrEqual(delTexBeforeDispose + 3);
     assets.clear();
   });
 });

@@ -842,4 +842,201 @@ describe('headless Chromium GPU renderer parity', () => {
 
     engine.dispose();
   });
+
+  it('renders true programmable overlay blend mode matching Canvas 2D in WebGL2 and WebGPU', async () => {
+    const engine = createPaperEngine([], {
+      document: { surfaceMode: 'infinite', initialPages: [] },
+    });
+    engine.viewport.setViewportSize(240, 120);
+    engine.viewport.setTransform(1, 0, 0);
+
+    // Left: dark gray #606060 backdrop + #ff0000 overlay -> dark red (~192, 0, 0), NOT #ff0000
+    // Middle: mid gray #808080 backdrop + rgba(255,0,0,0.5) overlay -> (192, 65, 65)
+    // Right: light gray #c0c0c0 backdrop + #ff0000 overlay -> bright pink (255, 129, 129), NOT #ff0000
+    const bgDark = createDefaultShapeNode('rect', {
+      id: 'bg-dark',
+      x: 0,
+      y: 0,
+      width: 80,
+      height: 120,
+      fill: { kind: 'solid', color: '#606060' },
+      stroke: null,
+    });
+    const bgMid = createDefaultShapeNode('rect', {
+      id: 'bg-mid',
+      x: 80,
+      y: 0,
+      width: 80,
+      height: 120,
+      fill: { kind: 'solid', color: '#808080' },
+      stroke: null,
+    });
+    const bgLight = createDefaultShapeNode('rect', {
+      id: 'bg-light',
+      x: 160,
+      y: 0,
+      width: 80,
+      height: 120,
+      fill: { kind: 'solid', color: '#c0c0c0' },
+      stroke: null,
+    });
+    const ovLeft = createDefaultShapeNode('rect', {
+      id: 'ov-left',
+      x: 10,
+      y: 10,
+      width: 60,
+      height: 100,
+      fill: { kind: 'solid', color: '#ff0000' },
+      blendMode: 'overlay',
+      stroke: null,
+    });
+    const ovMid = createDefaultShapeNode('rect', {
+      id: 'ov-mid',
+      x: 90,
+      y: 10,
+      width: 60,
+      height: 100,
+      fill: { kind: 'solid', color: '#ff0000' },
+      opacity: 0.5,
+      blendMode: 'overlay',
+      stroke: null,
+    });
+    const ovRight = createDefaultShapeNode('rect', {
+      id: 'ov-right',
+      x: 170,
+      y: 10,
+      width: 60,
+      height: 100,
+      fill: { kind: 'solid', color: '#ff0000' },
+      blendMode: 'overlay',
+      stroke: null,
+    });
+    const postNormal = createDefaultShapeNode('rect', {
+      id: 'post-norm',
+      x: 200,
+      y: 90,
+      width: 20,
+      height: 20,
+      fill: { kind: 'solid', color: '#00ff00' },
+      blendMode: 'normal',
+      stroke: null,
+    });
+    engine.doc.addNodes([bgDark, bgMid, bgLight, ovLeft, ovMid, ovRight, postNormal], false);
+
+    // Canvas 2D ground truth reference
+    const refCanvas = new OffscreenCanvas(240, 120);
+    const rctx = refCanvas.getContext('2d')!;
+    rctx.fillStyle = '#606060';
+    rctx.fillRect(0, 0, 80, 120);
+    rctx.fillStyle = '#808080';
+    rctx.fillRect(80, 0, 80, 120);
+    rctx.fillStyle = '#c0c0c0';
+    rctx.fillRect(160, 0, 80, 120);
+    rctx.globalCompositeOperation = 'overlay';
+    rctx.fillStyle = '#ff0000';
+    rctx.fillRect(10, 10, 60, 100);
+    rctx.globalAlpha = 0.5;
+    rctx.fillRect(90, 10, 60, 100);
+    rctx.globalAlpha = 1;
+    rctx.fillRect(170, 10, 60, 100);
+    rctx.globalCompositeOperation = 'source-over';
+    rctx.fillStyle = '#00ff00';
+    rctx.fillRect(200, 90, 20, 20);
+    const refData = rctx.getImageData(0, 0, 240, 120).data;
+    const refPx = (x: number, y: number) => {
+      const o = (y * 240 + x) * 4;
+      return [refData[o], refData[o + 1], refData[o + 2], refData[o + 3]];
+    };
+
+    const assertOverlayParity = (readPixel: (x: number, y: number) => Uint8Array) => {
+      for (const [px, py] of [
+        [40, 60],
+        [120, 60],
+        [200, 40],
+        [210, 100],
+      ]) {
+        const got = readPixel(px, py);
+        const exp = refPx(px, py);
+        expect(Math.abs(got[0] - exp[0])).toBeLessThanOrEqual(4);
+        expect(Math.abs(got[1] - exp[1])).toBeLessThanOrEqual(4);
+        expect(Math.abs(got[2] - exp[2])).toBeLessThanOrEqual(4);
+      }
+      // Specifically verify left overlay on #606060 is ~192 red, NOT 255 normal red
+      expect(readPixel(40, 60)[0]).toBeLessThan(210);
+      // Right overlay on #c0c0c0 preserves light tint (~129 G/B), NOT 0 G/B
+      expect(readPixel(200, 40)[1]).toBeGreaterThan(110);
+    };
+
+    const glCanvas = document.createElement('canvas');
+    glCanvas.width = 240;
+    glCanvas.height = 120;
+    const glBackend = createWebGLBackend({ clearColor: '#ffffff' });
+    await engine.attachRenderer(glCanvas, glBackend, 1);
+    engine.renderNow();
+    const gl = glCanvas.getContext('webgl2')!;
+    assertOverlayParity((x, y) => {
+      const px = new Uint8Array(4);
+      gl.readPixels(x, 120 - 1 - y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      return px;
+    });
+
+    const gpuAdapter =
+      typeof navigator !== 'undefined' && navigator.gpu
+        ? await navigator.gpu.requestAdapter()
+        : null;
+    if (gpuAdapter) {
+      const gpuCanvas = document.createElement('canvas');
+      gpuCanvas.width = 240;
+      gpuCanvas.height = 120;
+      document.body.appendChild(gpuCanvas);
+      const origGetContext = gpuCanvas.getContext.bind(gpuCanvas);
+      let gpuContext: GPUCanvasContext | null = null;
+      let gpuDevice: GPUDevice | null = null;
+      gpuCanvas.getContext = ((type: string, ...args: unknown[]) => {
+        const ctx = origGetContext(type as '2d', ...(args as []));
+        if (type === 'webgpu' && ctx) {
+          const gctx = ctx as unknown as GPUCanvasContext;
+          const origConfigure = gctx.configure.bind(gctx);
+          gctx.configure = (cfg: GPUCanvasConfiguration) => {
+            gpuDevice = cfg.device;
+            origConfigure({
+              ...cfg,
+              usage: (cfg.usage ?? GPUTextureUsage.RENDER_ATTACHMENT) | GPUTextureUsage.COPY_SRC,
+            });
+          };
+          gpuContext = gctx;
+        }
+        return ctx;
+      }) as typeof gpuCanvas.getContext;
+
+      const gpuBackend = createWebGPUBackend({ sampleCount: 4, clearColor: '#ffffff' });
+      await engine.attachRenderer(gpuCanvas, gpuBackend, 1);
+      engine.renderNow();
+
+      const dev = gpuDevice!;
+      const tex = gpuContext!.getCurrentTexture();
+      const bytesPerRow = Math.ceil((240 * 4) / 256) * 256;
+      const readBuf = dev.createBuffer({
+        size: bytesPerRow * 120,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      });
+      const enc = dev.createCommandEncoder();
+      enc.copyTextureToBuffer({ texture: tex }, { buffer: readBuf, bytesPerRow }, { width: 240, height: 120 });
+      dev.queue.submit([enc.finish()]);
+      await readBuf.mapAsync(GPUMapMode.READ);
+      const gpuData = new Uint8Array(readBuf.getMappedRange());
+      const isBgra = navigator.gpu.getPreferredCanvasFormat() === 'bgra8unorm';
+      assertOverlayParity((x, y) => {
+        const off = y * bytesPerRow + x * 4;
+        return isBgra
+          ? new Uint8Array([gpuData[off + 2], gpuData[off + 1], gpuData[off], gpuData[off + 3]])
+          : new Uint8Array([gpuData[off], gpuData[off + 1], gpuData[off + 2], gpuData[off + 3]]);
+      });
+      readBuf.unmap();
+      readBuf.destroy();
+      gpuCanvas.remove();
+    }
+
+    engine.dispose();
+  });
 });

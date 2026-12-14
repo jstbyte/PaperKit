@@ -699,4 +699,79 @@ describe('WebGPUBackend', () => {
     backend.dispose();
     assets.clear();
   });
+
+  it('lazily allocates ping-pong overlay targets only when overlay blendMode is present, resizes cleanly, and destroys on dispose', async () => {
+    const mock = createMockGpuEnvironment();
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { gpu: mock.navigatorGpu },
+      configurable: true,
+    });
+
+    const assets = new AssetStore();
+    const registry = new NodeTypeRegistry();
+    const normalRect = createDefaultShapeNode('rect', {
+      id: 'n-norm',
+      width: 100,
+      height: 100,
+      fill: { kind: 'solid', color: '#808080' },
+      blendMode: 'normal',
+    });
+    const overlayRect = createDefaultShapeNode('rect', {
+      id: 'n-ov',
+      x: 20,
+      y: 20,
+      width: 60,
+      height: 60,
+      fill: { kind: 'solid', color: '#ff0000' },
+      blendMode: 'overlay',
+    });
+
+    const backend = createWebGPUBackend({ sampleCount: 1 });
+    await backend.init(mock.canvas, assets, registry);
+    const texturesAfterInit = mock.device.createTexture.mock.calls.length;
+
+    const makeFrame = (
+      visibleNodes: typeof normalRect[],
+      width = 200,
+      height = 200,
+    ): RenderFrame => ({
+      doc: createDefaultDocumentState({ nodes: visibleNodes }),
+      visibleNodes,
+      viewport: { zoom: 1, panX: 0, panY: 0, matrix: [1, 0, 0, 1, 0, 0], inverse: [1, 0, 0, 1, 0, 0] },
+      width,
+      height,
+      dpr: 1,
+      overlaysBefore: [],
+      overlaysAfter: [],
+      marqueeRect: null,
+      selectionOverlay: null,
+    });
+
+    // Normal frame: zero offscreen ping-pong textures allocated, 1 render pass
+    backend.renderFrame(makeFrame([normalRect]));
+    expect(mock.device.createTexture.mock.calls.length).toBe(texturesAfterInit);
+    expect(mock.renderPassDescriptors).toHaveLength(1);
+
+    // Overlay frame: allocates 3 offscreen textures (sceneA, sceneB, overlaySrc) & uses multiple passes
+    backend.renderFrame(makeFrame([normalRect, overlayRect]));
+    const texturesAfterOverlay = mock.device.createTexture.mock.calls.length;
+    expect(texturesAfterOverlay).toBe(texturesAfterInit + 3);
+    expect(mock.renderPassDescriptors.length).toBeGreaterThan(2);
+
+    // Same size second overlay frame: reuses offscreen textures (0 new textures)
+    backend.renderFrame(makeFrame([normalRect, overlayRect]));
+    expect(mock.device.createTexture.mock.calls.length).toBe(texturesAfterOverlay);
+
+    // Resizing viewport destroys old 3 offscreen textures and creates 3 new ones
+    const destroyedBeforeResize = mock.destroyedTextures.length;
+    backend.renderFrame(makeFrame([normalRect, overlayRect], 300, 250));
+    expect(mock.destroyedTextures.length).toBe(destroyedBeforeResize + 3);
+    expect(mock.device.createTexture.mock.calls.length).toBe(texturesAfterOverlay + 3);
+
+    // Dispose destroys active 3 offscreen textures as well
+    const destroyedBeforeDispose = mock.destroyedTextures.length;
+    backend.dispose();
+    expect(mock.destroyedTextures.length).toBeGreaterThanOrEqual(destroyedBeforeDispose + 3);
+    assets.clear();
+  });
 });

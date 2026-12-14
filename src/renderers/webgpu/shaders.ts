@@ -144,6 +144,68 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 `;
 
+/** Fullscreen WGSL shader for programmable W3C `'overlay'` compositing of premultiplied layers. */
+export const OVERLAY_COMPOSITE_WGSL = /* wgsl */ `
+@group(0) @binding(0) var u_sampler: sampler;
+@group(0) @binding(1) var u_backdrop: texture_2d<f32>;
+@group(0) @binding(2) var u_src: texture_2d<f32>;
+
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@location(0) pos: vec2<f32>) -> VsOut {
+  var out: VsOut;
+  out.pos = vec4<f32>(pos.x * 2.0 - 1.0, 1.0 - pos.y * 2.0, 0.0, 1.0);
+  out.uv = pos;
+  return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+  let dst = textureSample(u_backdrop, u_sampler, in.uv);
+  let src = textureSample(u_src, u_sampler, in.uv);
+  let ad = dst.a;
+  let asrc = src.a;
+  let cd = select(vec3<f32>(0.0), clamp(dst.rgb / max(ad, 1e-6), vec3<f32>(0.0), vec3<f32>(1.0)), ad > 1e-5);
+  let cs = select(vec3<f32>(0.0), clamp(src.rgb / max(asrc, 1e-6), vec3<f32>(0.0), vec3<f32>(1.0)), asrc > 1e-5);
+  let blended = select(
+    1.0 - 2.0 * (1.0 - cd) * (1.0 - cs),
+    2.0 * cd * cs,
+    cd <= vec3<f32>(0.5),
+  );
+  let outRgb = (1.0 - ad) * src.rgb + (1.0 - asrc) * dst.rgb + asrc * ad * blended;
+  let outA = asrc + ad * (1.0 - asrc);
+  return vec4<f32>(outRgb, outA);
+}
+`;
+
+/** Fullscreen WGSL shader for copying an offscreen scene texture into a render target. */
+export const BLIT_WGSL = /* wgsl */ `
+@group(0) @binding(0) var u_sampler: sampler;
+@group(0) @binding(1) var u_tex: texture_2d<f32>;
+
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@location(0) pos: vec2<f32>) -> VsOut {
+  var out: VsOut;
+  out.pos = vec4<f32>(pos.x * 2.0 - 1.0, 1.0 - pos.y * 2.0, 0.0, 1.0);
+  out.uv = pos;
+  return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+  return textureSample(u_tex, u_sampler, in.uv);
+}
+`;
+
 /** Map PaperKit `BlendMode` to WebGPU premultiplied blend descriptors. */
 export function blendStateForMode(mode: BlendMode): GPUBlendState {
   switch (mode) {
@@ -170,9 +232,13 @@ export interface WebGPUPipelineBundle {
   readonly uniformBindGroupLayout: GPUBindGroupLayout;
   readonly imageTexBindGroupLayout: GPUBindGroupLayout;
   readonly gradientTexBindGroupLayout: GPUBindGroupLayout;
+  readonly overlayCompositeBindGroupLayout: GPUBindGroupLayout;
+  readonly blitBindGroupLayout: GPUBindGroupLayout;
   readonly solidPipelines: Readonly<Record<BlendMode, GPURenderPipeline>>;
   readonly gradientPipelines: Readonly<Record<BlendMode, GPURenderPipeline>>;
   readonly imagePipelines: Readonly<Record<BlendMode, GPURenderPipeline>>;
+  readonly overlayCompositePipeline: GPURenderPipeline;
+  readonly blitPipeline: GPURenderPipeline;
   readonly sampler: GPUSampler;
 }
 
@@ -211,9 +277,26 @@ export function createWebGPUPipelines(
     ],
   });
 
+  const overlayCompositeBindGroupLayout = device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: STAGE_FRAGMENT, sampler: { type: 'filtering' } },
+      { binding: 1, visibility: STAGE_FRAGMENT, texture: { sampleType: 'float' } },
+      { binding: 2, visibility: STAGE_FRAGMENT, texture: { sampleType: 'float' } },
+    ],
+  });
+
+  const blitBindGroupLayout = device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: STAGE_FRAGMENT, sampler: { type: 'filtering' } },
+      { binding: 1, visibility: STAGE_FRAGMENT, texture: { sampleType: 'float' } },
+    ],
+  });
+
   const solidModule = device.createShaderModule({ code: SOLID_WGSL });
   const gradientModule = device.createShaderModule({ code: GRADIENT_WGSL });
   const imageModule = device.createShaderModule({ code: IMAGE_WGSL });
+  const overlayModule = device.createShaderModule({ code: OVERLAY_COMPOSITE_WGSL });
+  const blitModule = device.createShaderModule({ code: BLIT_WGSL });
 
   const solidLayout = device.createPipelineLayout({
     bindGroupLayouts: [uniformBindGroupLayout],
@@ -223,6 +306,12 @@ export function createWebGPUPipelines(
   });
   const imageLayout = device.createPipelineLayout({
     bindGroupLayouts: [uniformBindGroupLayout, imageTexBindGroupLayout],
+  });
+  const overlayCompositeLayout = device.createPipelineLayout({
+    bindGroupLayouts: [overlayCompositeBindGroupLayout],
+  });
+  const blitLayout = device.createPipelineLayout({
+    bindGroupLayouts: [blitBindGroupLayout],
   });
 
   const vertexBufferLayout: GPUVertexBufferLayout = {
@@ -274,6 +363,30 @@ export function createWebGPUPipelines(
     });
   }
 
+  const overlayCompositePipeline = device.createRenderPipeline({
+    layout: overlayCompositeLayout,
+    vertex: { module: overlayModule, entryPoint: 'vs_main', buffers: [vertexBufferLayout] },
+    fragment: {
+      module: overlayModule,
+      entryPoint: 'fs_main',
+      targets: [{ format }],
+    },
+    primitive: { topology: 'triangle-list' },
+    multisample: { count: sampleCount },
+  });
+
+  const blitPipeline = device.createRenderPipeline({
+    layout: blitLayout,
+    vertex: { module: blitModule, entryPoint: 'vs_main', buffers: [vertexBufferLayout] },
+    fragment: {
+      module: blitModule,
+      entryPoint: 'fs_main',
+      targets: [{ format }],
+    },
+    primitive: { topology: 'triangle-list' },
+    multisample: { count: sampleCount },
+  });
+
   const sampler = device.createSampler({
     magFilter: 'linear',
     minFilter: 'linear',
@@ -285,9 +398,13 @@ export function createWebGPUPipelines(
     uniformBindGroupLayout,
     imageTexBindGroupLayout,
     gradientTexBindGroupLayout,
+    overlayCompositeBindGroupLayout,
+    blitBindGroupLayout,
     solidPipelines,
     gradientPipelines,
     imagePipelines,
+    overlayCompositePipeline,
+    blitPipeline,
     sampler,
   };
 }

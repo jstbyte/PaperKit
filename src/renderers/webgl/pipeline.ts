@@ -130,6 +130,53 @@ void main() {
 }
 `;
 
+const FULLSCREEN_VS = `#version 300 es
+precision highp float;
+in vec2 a_pos;
+out vec2 v_uv;
+void main() {
+  gl_Position = vec4(a_pos * 2.0 - 1.0, 0.0, 1.0);
+  v_uv = a_pos;
+}
+`;
+
+const OVERLAY_COMPOSITE_FS = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_backdrop;
+uniform sampler2D u_src;
+out vec4 outColor;
+float overlayCh(float cb, float cs) {
+  return cb <= 0.5 ? (2.0 * cb * cs) : (1.0 - 2.0 * (1.0 - cb) * (1.0 - cs));
+}
+void main() {
+  vec4 dst = texture(u_backdrop, v_uv);
+  vec4 src = texture(u_src, v_uv);
+  float ad = dst.a;
+  float asrc = src.a;
+  vec3 cd = ad > 1e-5 ? clamp(dst.rgb / ad, 0.0, 1.0) : vec3(0.0);
+  vec3 cs = asrc > 1e-5 ? clamp(src.rgb / asrc, 0.0, 1.0) : vec3(0.0);
+  vec3 blended = vec3(
+    overlayCh(cd.r, cs.r),
+    overlayCh(cd.g, cs.g),
+    overlayCh(cd.b, cs.b)
+  );
+  vec3 outRgb = (1.0 - ad) * src.rgb + (1.0 - asrc) * dst.rgb + asrc * ad * blended;
+  float outA = asrc + ad * (1.0 - asrc);
+  outColor = vec4(outRgb, outA);
+}
+`;
+
+const BLIT_FS = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_tex;
+out vec4 outColor;
+void main() {
+  outColor = texture(u_tex, v_uv);
+}
+`;
+
 function compileShader(
   gl: WebGL2RenderingContext,
   type: number,
@@ -207,13 +254,26 @@ export interface WebGLProgramBundle {
   readonly solid: SolidProgramInfo;
   readonly gradient: GradientProgramInfo;
   readonly image: ImageProgramInfo;
+  readonly overlay: {
+    readonly program: WebGLProgram;
+    readonly aPos: number;
+    readonly uBackdrop: WebGLUniformLocation | null;
+    readonly uSrc: WebGLUniformLocation | null;
+  };
+  readonly blit: {
+    readonly program: WebGLProgram;
+    readonly aPos: number;
+    readonly uTex: WebGLUniformLocation | null;
+  };
 }
 
-/** Compile and link solid vector, gradient vector, and filtered image WebGL2 programs. */
+/** Compile and link solid vector, gradient vector, filtered image, and overlay WebGL2 programs. */
 export function createWebGLPrograms(gl: WebGL2RenderingContext): WebGLProgramBundle {
   const solidProg = linkProgram(gl, SOLID_VS, SOLID_FS);
   const gradientProg = linkProgram(gl, GRADIENT_VS, GRADIENT_FS);
   const imageProg = linkProgram(gl, IMAGE_VS, IMAGE_FS);
+  const overlayProg = linkProgram(gl, FULLSCREEN_VS, OVERLAY_COMPOSITE_FS);
+  const blitProg = linkProgram(gl, FULLSCREEN_VS, BLIT_FS);
 
   return {
     solid: {
@@ -242,6 +302,17 @@ export function createWebGLPrograms(gl: WebGL2RenderingContext): WebGLProgramBun
       uImage: gl.getUniformLocation(imageProg, 'u_image'),
       uLut: gl.getUniformLocation(imageProg, 'u_lut'),
       uMask: gl.getUniformLocation(imageProg, 'u_mask'),
+    },
+    overlay: {
+      program: overlayProg,
+      aPos: gl.getAttribLocation(overlayProg, 'a_pos'),
+      uBackdrop: gl.getUniformLocation(overlayProg, 'u_backdrop'),
+      uSrc: gl.getUniformLocation(overlayProg, 'u_src'),
+    },
+    blit: {
+      program: blitProg,
+      aPos: gl.getAttribLocation(blitProg, 'a_pos'),
+      uTex: gl.getUniformLocation(blitProg, 'u_tex'),
     },
   };
 }

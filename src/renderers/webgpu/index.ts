@@ -58,8 +58,24 @@ export interface WebGPUBackendOptions {
 
 const BUF_COPY_DST = typeof GPUBufferUsage !== 'undefined' ? GPUBufferUsage.COPY_DST : 0x0008;
 const BUF_UNIFORM = typeof GPUBufferUsage !== 'undefined' ? GPUBufferUsage.UNIFORM : 0x0040;
+const TEX_BINDING = typeof GPUTextureUsage !== 'undefined' ? GPUTextureUsage.TEXTURE_BINDING : 0x04;
 const TEX_RENDER_ATTACHMENT =
   typeof GPUTextureUsage !== 'undefined' ? GPUTextureUsage.RENDER_ATTACHMENT : 0x10;
+
+interface WebGPUOverlayTargets {
+  readonly width: number;
+  readonly height: number;
+  readonly sceneA: GPUTexture;
+  readonly sceneB: GPUTexture;
+  readonly overlaySrc: GPUTexture;
+  readonly viewA: GPUTextureView;
+  readonly viewB: GPUTextureView;
+  readonly viewSrc: GPUTextureView;
+  readonly compositeAWithSrc: GPUBindGroup;
+  readonly compositeBWithSrc: GPUBindGroup;
+  readonly blitA: GPUBindGroup;
+  readonly blitB: GPUBindGroup;
+}
 
 const UNIFORM_SLOT_BYTES = 256;
 const UNIFORM_SLOT_FLOATS = 64;
@@ -235,6 +251,7 @@ export class WebGPUBackend implements RenderBackend {
   private msaaTexture: GPUTexture | null = null;
   private msaaWidth = 0;
   private msaaHeight = 0;
+  private overlayTargets: WebGPUOverlayTargets | null = null;
 
   private uniformCapacity = INITIAL_UNIFORM_SLOTS;
   private uniformScratch = new Float32Array(INITIAL_UNIFORM_SLOTS * UNIFORM_SLOT_FLOATS);
@@ -358,6 +375,88 @@ export class WebGPUBackend implements RenderBackend {
       usage: TEX_RENDER_ATTACHMENT,
     });
     return this.msaaTexture.createView();
+  }
+
+  private destroyOverlayTargets(): void {
+    if (!this.overlayTargets) return;
+    this.overlayTargets.sceneA.destroy();
+    this.overlayTargets.sceneB.destroy();
+    this.overlayTargets.overlaySrc.destroy();
+    this.overlayTargets = null;
+  }
+
+  private ensureOverlayTargets(width: number, height: number): WebGPUOverlayTargets {
+    if (
+      this.overlayTargets &&
+      this.overlayTargets.width === width &&
+      this.overlayTargets.height === height
+    ) {
+      return this.overlayTargets;
+    }
+    this.destroyOverlayTargets();
+    const device = this.ctxState!.device;
+    const format = this.ctxState!.format;
+    const pipelines = this.pipelines!;
+    const makeTex = () =>
+      device.createTexture({
+        size: { width, height },
+        sampleCount: 1,
+        format,
+        usage: TEX_RENDER_ATTACHMENT | TEX_BINDING,
+      });
+    const sceneA = makeTex();
+    const sceneB = makeTex();
+    const overlaySrc = makeTex();
+    const viewA = sceneA.createView();
+    const viewB = sceneB.createView();
+    const viewSrc = overlaySrc.createView();
+
+    const compositeAWithSrc = device.createBindGroup({
+      layout: pipelines.overlayCompositeBindGroupLayout,
+      entries: [
+        { binding: 0, resource: pipelines.sampler },
+        { binding: 1, resource: viewA },
+        { binding: 2, resource: viewSrc },
+      ],
+    });
+    const compositeBWithSrc = device.createBindGroup({
+      layout: pipelines.overlayCompositeBindGroupLayout,
+      entries: [
+        { binding: 0, resource: pipelines.sampler },
+        { binding: 1, resource: viewB },
+        { binding: 2, resource: viewSrc },
+      ],
+    });
+    const blitA = device.createBindGroup({
+      layout: pipelines.blitBindGroupLayout,
+      entries: [
+        { binding: 0, resource: pipelines.sampler },
+        { binding: 1, resource: viewA },
+      ],
+    });
+    const blitB = device.createBindGroup({
+      layout: pipelines.blitBindGroupLayout,
+      entries: [
+        { binding: 0, resource: pipelines.sampler },
+        { binding: 1, resource: viewB },
+      ],
+    });
+
+    this.overlayTargets = {
+      width,
+      height,
+      sceneA,
+      sceneB,
+      overlaySrc,
+      viewA,
+      viewB,
+      viewSrc,
+      compositeAWithSrc,
+      compositeBWithSrc,
+      blitA,
+      blitB,
+    };
+    return this.overlayTargets;
   }
 
   renderFrame(frame: RenderFrame): void {
@@ -1142,65 +1241,165 @@ export class WebGPUBackend implements RenderBackend {
       frame.clearColor !== undefined ? frame.clearColor : this.options.clearColor,
     );
     const clearValue: GPUColorDict = { r: cr, g: cg, b: cb, a: ca };
+    const transparentClear: GPUColorDict = { r: 0, g: 0, b: 0, a: 0 };
 
-    const colorAttachment: GPURenderPassColorAttachment = msaaView
-      ? {
-          view: msaaView,
-          resolveTarget: swapView,
-          loadOp: 'clear',
-          storeOp: 'discard',
-          clearValue,
-        }
-      : {
-          view: swapView,
-          loadOp: 'clear',
-          storeOp: 'store',
-          clearValue,
-        };
+    const makeAttachment = (
+      targetView: GPUTextureView,
+      clear: GPUColorDict,
+    ): GPURenderPassColorAttachment =>
+      msaaView
+        ? {
+            view: msaaView,
+            resolveTarget: targetView,
+            loadOp: 'clear',
+            storeOp: 'discard',
+            clearValue: clear,
+          }
+        : {
+            view: targetView,
+            loadOp: 'clear',
+            storeOp: 'store',
+            clearValue: clear,
+          };
 
-    const encoder = this.ctxState.device.createCommandEncoder();
-    const pass = encoder.beginRenderPass({ colorAttachments: [colorAttachment] });
-
-    for (const cmd of this.drawQueue) {
+    const encodeDraw = (
+      pass: GPURenderPassEncoder,
+      cmd: DrawCommand,
+      overrideBlend?: BlendMode,
+    ): void => {
+      const mode = overrideBlend ?? cmd.blendMode;
       if (cmd.kind === 'solid-persistent') {
-        pass.setPipeline(this.pipelines.solidPipelines[cmd.blendMode]);
+        pass.setPipeline(this.pipelines!.solidPipelines[mode]);
         pass.setBindGroup(0, this.uniformBindGroup!, [cmd.uniformOffset]);
         pass.setVertexBuffer(0, cmd.buffers.vertexBuffer);
         pass.setIndexBuffer(cmd.buffers.indexBuffer, 'uint32');
         pass.drawIndexed(cmd.buffers.indexCount);
       } else if (cmd.kind === 'solid-transient') {
-        if (!transient.vertexBuffer || !transient.indexBuffer) continue;
-        pass.setPipeline(this.pipelines.solidPipelines[cmd.blendMode]);
+        if (!transient.vertexBuffer || !transient.indexBuffer) return;
+        pass.setPipeline(this.pipelines!.solidPipelines[mode]);
         pass.setBindGroup(0, this.uniformBindGroup!, [cmd.uniformOffset]);
         pass.setVertexBuffer(0, transient.vertexBuffer, cmd.vertexOffsetBytes);
         pass.setIndexBuffer(transient.indexBuffer, 'uint32', cmd.indexOffsetBytes);
         pass.drawIndexed(cmd.indexCount);
       } else if (cmd.kind === 'gradient-persistent') {
-        pass.setPipeline(this.pipelines.gradientPipelines[cmd.blendMode]);
+        pass.setPipeline(this.pipelines!.gradientPipelines[mode]);
         pass.setBindGroup(0, this.uniformBindGroup!, [cmd.uniformOffset]);
         pass.setBindGroup(1, cmd.texBindGroup);
         pass.setVertexBuffer(0, cmd.buffers.vertexBuffer);
         pass.setIndexBuffer(cmd.buffers.indexBuffer, 'uint32');
         pass.drawIndexed(cmd.buffers.indexCount);
       } else if (cmd.kind === 'gradient-transient') {
-        if (!transient.vertexBuffer || !transient.indexBuffer) continue;
-        pass.setPipeline(this.pipelines.gradientPipelines[cmd.blendMode]);
+        if (!transient.vertexBuffer || !transient.indexBuffer) return;
+        pass.setPipeline(this.pipelines!.gradientPipelines[mode]);
         pass.setBindGroup(0, this.uniformBindGroup!, [cmd.uniformOffset]);
         pass.setBindGroup(1, cmd.texBindGroup);
         pass.setVertexBuffer(0, transient.vertexBuffer, cmd.vertexOffsetBytes);
         pass.setIndexBuffer(transient.indexBuffer, 'uint32', cmd.indexOffsetBytes);
         pass.drawIndexed(cmd.indexCount);
       } else {
-        pass.setPipeline(this.pipelines.imagePipelines[cmd.blendMode]);
+        pass.setPipeline(this.pipelines!.imagePipelines[mode]);
         pass.setBindGroup(0, this.uniformBindGroup!, [cmd.uniformOffset]);
         pass.setBindGroup(1, cmd.texBindGroup);
         pass.setVertexBuffer(0, cmd.buffers.vertexBuffer);
         pass.setIndexBuffer(cmd.buffers.indexBuffer, 'uint32');
         pass.drawIndexed(cmd.buffers.indexCount);
       }
+    };
+
+    const drawFullscreenQuad = (pass: GPURenderPassEncoder): void => {
+      pass.setVertexBuffer(0, this.vectors!.unitQuadVertexBuffer);
+      pass.setIndexBuffer(this.vectors!.unitQuadIndexBuffer, 'uint32');
+      pass.drawIndexed(6);
+    };
+
+    const firstOverlayIdx = this.drawQueue.findIndex((c) => c.blendMode === 'overlay');
+    const encoder = this.ctxState.device.createCommandEncoder();
+
+    if (firstOverlayIdx === -1) {
+      const pass = encoder.beginRenderPass({
+        colorAttachments: [makeAttachment(swapView, clearValue)],
+      });
+      for (const cmd of this.drawQueue) {
+        encodeDraw(pass, cmd);
+      }
+      pass.end();
+    } else {
+      const targets = this.ensureOverlayTargets(pixelW, pixelH);
+      let useAAsCurrent = true;
+
+      // Render backdrop commands before first overlay into sceneA
+      const pass0 = encoder.beginRenderPass({
+        colorAttachments: [makeAttachment(targets.viewA, clearValue)],
+      });
+      for (let i = 0; i < firstOverlayIdx; i++) {
+        encodeDraw(pass0, this.drawQueue[i]);
+      }
+      pass0.end();
+
+      let idx = firstOverlayIdx;
+      while (idx < this.drawQueue.length) {
+        const cmd = this.drawQueue[idx];
+        if (cmd.blendMode === 'overlay') {
+          // 1. Render foreground overlay node isolated onto transparent overlaySrc
+          const srcPass = encoder.beginRenderPass({
+            colorAttachments: [makeAttachment(targets.viewSrc, transparentClear)],
+          });
+          encodeDraw(srcPass, cmd, 'normal');
+          srcPass.end();
+
+          // 2. Programmable W3C 'overlay' composite against current scene
+          const isLast = idx === this.drawQueue.length - 1;
+          const destView = isLast
+            ? swapView
+            : useAAsCurrent
+              ? targets.viewB
+              : targets.viewA;
+          const compPass = encoder.beginRenderPass({
+            colorAttachments: [makeAttachment(destView, transparentClear)],
+          });
+          compPass.setPipeline(this.pipelines.overlayCompositePipeline);
+          compPass.setBindGroup(
+            0,
+            useAAsCurrent ? targets.compositeAWithSrc : targets.compositeBWithSrc,
+          );
+          drawFullscreenQuad(compPass);
+          compPass.end();
+
+          if (!isLast) {
+            useAAsCurrent = !useAAsCurrent;
+          }
+          idx++;
+        } else {
+          // Contiguous non-overlay commands after an overlay layer
+          let endIdx = idx + 1;
+          while (endIdx < this.drawQueue.length && this.drawQueue[endIdx].blendMode !== 'overlay') {
+            endIdx++;
+          }
+          const isFinalSegment = endIdx === this.drawQueue.length;
+          const destView = isFinalSegment
+            ? swapView
+            : useAAsCurrent
+              ? targets.viewB
+              : targets.viewA;
+          const contPass = encoder.beginRenderPass({
+            colorAttachments: [makeAttachment(destView, transparentClear)],
+          });
+          contPass.setPipeline(this.pipelines.blitPipeline);
+          contPass.setBindGroup(0, useAAsCurrent ? targets.blitA : targets.blitB);
+          drawFullscreenQuad(contPass);
+          for (let j = idx; j < endIdx; j++) {
+            encodeDraw(contPass, this.drawQueue[j]);
+          }
+          contPass.end();
+
+          if (!isFinalSegment) {
+            useAAsCurrent = !useAAsCurrent;
+          }
+          idx = endIdx;
+        }
+      }
     }
 
-    pass.end();
     this.ctxState.device.queue.submit([encoder.finish()]);
     this.textures.endFrame();
   }
@@ -1246,6 +1445,7 @@ export class WebGPUBackend implements RenderBackend {
   private cleanupGpuResources(destroyDevice: boolean): void {
     this.drawQueue.length = 0;
     this.nodeAssetMap.clear();
+    this.destroyOverlayTargets();
     this.msaaTexture?.destroy();
     this.msaaTexture = null;
     this.uniformBuffer?.destroy();

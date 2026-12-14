@@ -81,6 +81,29 @@ interface GlTexEntry {
   lastUsedFrame?: number;
 }
 
+interface GlOverlayTargets {
+  readonly width: number;
+  readonly height: number;
+  readonly texA: WebGLTexture;
+  readonly fboA: WebGLFramebuffer;
+  readonly texB: WebGLTexture;
+  readonly fboB: WebGLFramebuffer;
+  readonly texSrc: WebGLTexture;
+  readonly fboSrc: WebGLFramebuffer;
+}
+
+function hasOverlayBlendNode(nodes: readonly SceneNode[]): boolean {
+  for (const node of nodes) {
+    if (!node.visible || node.opacity <= 0) continue;
+    if (node.kind === 'group' && 'children' in node) {
+      if (hasOverlayBlendNode((node as GroupNode).children)) return true;
+      continue;
+    }
+    if (node.blendMode === 'overlay') return true;
+  }
+  return false;
+}
+
 const MAX_INLINE_BITMAP_CACHE = 256;
 
 function makeMat4FromMat2D(
@@ -206,6 +229,7 @@ export class WebGLBackend implements RenderBackend {
   private transientIbo: WebGLBuffer | null = null;
   private defaultMaskTex: WebGLTexture | null = null;
   private identityLutTex: WebGLTexture | null = null;
+  private overlayTargets: GlOverlayTargets | null = null;
 
   private readonly mvpScratch = new Float32Array(16);
   private readonly invHScratch = new Float32Array(16);
@@ -531,6 +555,62 @@ export class WebGLBackend implements RenderBackend {
     return tex;
   }
 
+  private destroyOverlayTargets(): void {
+    const gl = this.ctxState?.gl;
+    if (!this.overlayTargets || !gl) {
+      this.overlayTargets = null;
+      return;
+    }
+    gl.deleteFramebuffer(this.overlayTargets.fboA);
+    gl.deleteFramebuffer(this.overlayTargets.fboB);
+    gl.deleteFramebuffer(this.overlayTargets.fboSrc);
+    gl.deleteTexture(this.overlayTargets.texA);
+    gl.deleteTexture(this.overlayTargets.texB);
+    gl.deleteTexture(this.overlayTargets.texSrc);
+    this.overlayTargets = null;
+  }
+
+  private ensureOverlayTargets(width: number, height: number): GlOverlayTargets {
+    if (
+      this.overlayTargets &&
+      this.overlayTargets.width === width &&
+      this.overlayTargets.height === height
+    ) {
+      return this.overlayTargets;
+    }
+    this.destroyOverlayTargets();
+    const gl = this.ctxState!.gl;
+    const makePair = () => {
+      const tex = gl.createTexture();
+      const fbo = gl.createFramebuffer();
+      if (!tex || !fbo) throw new Error('Failed to create WebGL2 overlay FBO target');
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      return { tex, fbo };
+    };
+    const a = makePair();
+    const b = makePair();
+    const src = makePair();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    this.overlayTargets = {
+      width,
+      height,
+      texA: a.tex,
+      fboA: a.fbo,
+      texB: b.tex,
+      fboB: b.fbo,
+      texSrc: src.tex,
+      fboSrc: src.fbo,
+    };
+    return this.overlayTargets;
+  }
+
   renderFrame(frame: RenderFrame): void {
     if (
       this.disposed ||
@@ -553,11 +633,54 @@ export class WebGLBackend implements RenderBackend {
     const [cr, cg, cb, ca] = resolveClearColorRgba(
       frame.clearColor !== undefined ? frame.clearColor : this.options.clearColor,
     );
+    const useOverlayPingPong = hasOverlayBlendNode(frame.visibleNodes);
+    const targets = useOverlayPingPong ? this.ensureOverlayTargets(pixelW, pixelH) : null;
+    let currentFbo: WebGLFramebuffer | null = targets ? targets.fboA : null;
+    let currentTex: WebGLTexture | null = targets ? targets.texA : null;
+    let otherFbo: WebGLFramebuffer | null = targets ? targets.fboB : null;
+    let otherTex: WebGLTexture | null = targets ? targets.texB : null;
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, currentFbo);
     gl.viewport(0, 0, pixelW, pixelH);
     gl.clearColor(cr, cg, cb, ca);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
     this.nodeAssetMap.clear();
+
+    const runWithOverlay = (blendMode: BlendMode, drawNormal: (effectiveMode: BlendMode) => void): void => {
+      if (blendMode !== 'overlay' || !targets || !this.quadVbo || !this.quadIbo) {
+        drawNormal(blendMode);
+        return;
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, targets.fboSrc);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      drawNormal('normal');
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, otherFbo);
+      gl.disable(gl.BLEND);
+      const ovProg = this.programs!.overlay;
+      gl.useProgram(ovProg.program);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, currentTex);
+      gl.uniform1i(ovProg.uBackdrop, 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, targets.texSrc);
+      gl.uniform1i(ovProg.uSrc, 1);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.quadVbo);
+      gl.enableVertexAttribArray(ovProg.aPos);
+      gl.vertexAttribPointer(ovProg.aPos, 2, gl.FLOAT, false, 8, 0);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.quadIbo);
+      gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_INT, 0);
+
+      const prevFbo = currentFbo;
+      const prevTex = currentTex;
+      currentFbo = otherFbo;
+      currentTex = otherTex;
+      otherFbo = prevFbo;
+      otherTex = prevTex;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, currentFbo);
+    };
 
     const screenMat: Mat2D = [
       frame.viewport.zoom * frame.dpr,
@@ -580,18 +703,20 @@ export class WebGLBackend implements RenderBackend {
     ): void => {
       const parsed = parseColor(colorStr);
       if (!parsed || parsed.a === 0 || opacity <= 0) return;
-      const solid = this.programs!.solid;
-      applyWebGLBlendMode(gl, blendMode);
-      gl.useProgram(solid.program);
-      makeMat4FromMat2D(this.mvpScratch, mat, pixelW, pixelH);
-      gl.uniformMatrix4fv(solid.uMvp, false, this.mvpScratch);
       const rgba = colorToPremultipliedFloat4(parsed, opacity);
-      gl.uniform4f(solid.uColor, rgba[0], rgba[1], rgba[2], rgba[3]);
-      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-      gl.enableVertexAttribArray(solid.aPos);
-      gl.vertexAttribPointer(solid.aPos, 2, gl.FLOAT, false, 8, 0);
-      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
-      gl.drawElements(gl.TRIANGLES, indexCount, gl.UNSIGNED_INT, 0);
+      runWithOverlay(blendMode, (effectiveMode) => {
+        const solid = this.programs!.solid;
+        applyWebGLBlendMode(gl, effectiveMode);
+        gl.useProgram(solid.program);
+        makeMat4FromMat2D(this.mvpScratch, mat, pixelW, pixelH);
+        gl.uniformMatrix4fv(solid.uMvp, false, this.mvpScratch);
+        gl.uniform4f(solid.uColor, rgba[0], rgba[1], rgba[2], rgba[3]);
+        gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+        gl.enableVertexAttribArray(solid.aPos);
+        gl.vertexAttribPointer(solid.aPos, 2, gl.FLOAT, false, 8, 0);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+        gl.drawElements(gl.TRIANGLES, indexCount, gl.UNSIGNED_INT, 0);
+      });
     };
 
     const drawPersistentSolid = (
@@ -645,38 +770,41 @@ export class WebGLBackend implements RenderBackend {
     ): void => {
       const effOpacity = Math.min(1, Math.max(0, opacity * (paint.opacity ?? 1)));
       if (paint.stops.length === 0 || effOpacity <= 0) return;
-      const prog = this.programs!.gradient;
-      applyWebGLBlendMode(gl, blendMode);
-      gl.useProgram(prog.program);
-      makeMat4FromMat2D(this.mvpScratch, mat, pixelW, pixelH);
-      gl.uniformMatrix4fv(prog.uMvp, false, this.mvpScratch);
-      if (paint.kind === 'linear-gradient') {
-        gl.uniform4f(
-          prog.uGradVec,
-          paint.x0 * boxWidth,
-          paint.y0 * boxHeight,
-          paint.x1 * boxWidth,
-          paint.y1 * boxHeight,
-        );
-        gl.uniform4f(prog.uGradParams, 0, effOpacity, 0, 0);
-      } else {
-        gl.uniform4f(
-          prog.uGradVec,
-          paint.cx * boxWidth,
-          paint.cy * boxHeight,
-          Math.max(0, paint.r) * Math.max(boxWidth, boxHeight),
-          0,
-        );
-        gl.uniform4f(prog.uGradParams, 1, effOpacity, 0, 0);
-      }
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, this.getGradientTexture(paint.stops));
-      gl.uniform1i(prog.uRamp, 0);
-      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-      gl.enableVertexAttribArray(prog.aPos);
-      gl.vertexAttribPointer(prog.aPos, 2, gl.FLOAT, false, 8, 0);
-      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
-      gl.drawElements(gl.TRIANGLES, indexCount, gl.UNSIGNED_INT, 0);
+      const rampTex = this.getGradientTexture(paint.stops);
+      runWithOverlay(blendMode, (effectiveMode) => {
+        const prog = this.programs!.gradient;
+        applyWebGLBlendMode(gl, effectiveMode);
+        gl.useProgram(prog.program);
+        makeMat4FromMat2D(this.mvpScratch, mat, pixelW, pixelH);
+        gl.uniformMatrix4fv(prog.uMvp, false, this.mvpScratch);
+        if (paint.kind === 'linear-gradient') {
+          gl.uniform4f(
+            prog.uGradVec,
+            paint.x0 * boxWidth,
+            paint.y0 * boxHeight,
+            paint.x1 * boxWidth,
+            paint.y1 * boxHeight,
+          );
+          gl.uniform4f(prog.uGradParams, 0, effOpacity, 0, 0);
+        } else {
+          gl.uniform4f(
+            prog.uGradVec,
+            paint.cx * boxWidth,
+            paint.cy * boxHeight,
+            Math.max(0, paint.r) * Math.max(boxWidth, boxHeight),
+            0,
+          );
+          gl.uniform4f(prog.uGradParams, 1, effOpacity, 0, 0);
+        }
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, rampTex);
+        gl.uniform1i(prog.uRamp, 0);
+        gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+        gl.enableVertexAttribArray(prog.aPos);
+        gl.vertexAttribPointer(prog.aPos, 2, gl.FLOAT, false, 8, 0);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+        gl.drawElements(gl.TRIANGLES, indexCount, gl.UNSIGNED_INT, 0);
+      });
     };
 
     const drawPersistentPaint = (
@@ -777,63 +905,65 @@ export class WebGLBackend implements RenderBackend {
           ? this.getImageTexture(opts.assetId, targetW, targetH)
           : null;
       if (!imgTex || !this.quadVbo || !this.quadIbo) return;
-      const prog = this.programs!.image;
-      applyWebGLBlendMode(gl, opts.blendMode);
-      gl.useProgram(prog.program);
+      const lutTex = this.getLutTexture(opts.filters);
+      const maskTex = this.getMaskTexture(opts.mask, opts.rect.width, opts.rect.height);
 
-      const quadMat = multiplyMat2D(opts.worldMat, [
-        opts.rect.width,
-        0,
-        0,
-        opts.rect.height,
-        opts.rect.x,
-        opts.rect.y,
-      ]);
-      makeMat4FromMat2D(this.mvpScratch, quadMat, pixelW, pixelH);
-      makeHomographyMat4(this.invHScratch, opts.homography);
+      runWithOverlay(opts.blendMode, (effectiveMode) => {
+        const prog = this.programs!.image;
+        applyWebGLBlendMode(gl, effectiveMode);
+        gl.useProgram(prog.program);
 
-      gl.uniformMatrix4fv(prog.uMvp, false, this.mvpScratch);
-      gl.uniformMatrix4fv(prog.uInvH, false, this.invHScratch);
-      gl.uniform4f(prog.uCrop, opts.crop.x, opts.crop.y, opts.crop.width, opts.crop.height);
+        const quadMat = multiplyMat2D(opts.worldMat, [
+          opts.rect.width,
+          0,
+          0,
+          opts.rect.height,
+          opts.rect.x,
+          opts.rect.y,
+        ]);
+        makeMat4FromMat2D(this.mvpScratch, quadMat, pixelW, pixelH);
+        makeHomographyMat4(this.invHScratch, opts.homography);
 
-      const bg = parseColor(opts.backgroundColor);
-      if (bg) {
-        const bgF = colorToPremultipliedFloat4(bg, 1);
-        gl.uniform4f(prog.uBgColor, bgF[0], bgF[1], bgF[2], bgF[3]);
-      } else {
-        gl.uniform4f(prog.uBgColor, 0, 0, 0, 0);
-      }
+        gl.uniformMatrix4fv(prog.uMvp, false, this.mvpScratch);
+        gl.uniformMatrix4fv(prog.uInvH, false, this.invHScratch);
+        gl.uniform4f(prog.uCrop, opts.crop.x, opts.crop.y, opts.crop.width, opts.crop.height);
 
-      gl.uniform4f(
-        prog.uFlags,
-        opts.opacity,
-        opts.mask?.inverted ? 1 : 0,
-        bg ? 1 : 0,
-        opts.homography ? 1 : 0,
-      );
-      const { saturation } = extractColorAdjustParams(opts.filters);
-      gl.uniform4f(prog.uColorParams, saturation, 0, 0, 0);
+        const bg = parseColor(opts.backgroundColor);
+        if (bg) {
+          const bgF = colorToPremultipliedFloat4(bg, 1);
+          gl.uniform4f(prog.uBgColor, bgF[0], bgF[1], bgF[2], bgF[3]);
+        } else {
+          gl.uniform4f(prog.uBgColor, 0, 0, 0, 0);
+        }
 
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, imgTex);
-      gl.uniform1i(prog.uImage, 0);
+        gl.uniform4f(
+          prog.uFlags,
+          opts.opacity,
+          opts.mask?.inverted ? 1 : 0,
+          bg ? 1 : 0,
+          opts.homography ? 1 : 0,
+        );
+        const { saturation } = extractColorAdjustParams(opts.filters);
+        gl.uniform4f(prog.uColorParams, saturation, 0, 0, 0);
 
-      gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, this.getLutTexture(opts.filters));
-      gl.uniform1i(prog.uLut, 1);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, imgTex);
+        gl.uniform1i(prog.uImage, 0);
 
-      gl.activeTexture(gl.TEXTURE2);
-      gl.bindTexture(
-        gl.TEXTURE_2D,
-        this.getMaskTexture(opts.mask, opts.rect.width, opts.rect.height),
-      );
-      gl.uniform1i(prog.uMask, 2);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, lutTex);
+        gl.uniform1i(prog.uLut, 1);
 
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.quadVbo);
-      gl.enableVertexAttribArray(prog.aPos);
-      gl.vertexAttribPointer(prog.aPos, 2, gl.FLOAT, false, 8, 0);
-      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.quadIbo);
-      gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_INT, 0);
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D, maskTex);
+        gl.uniform1i(prog.uMask, 2);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.quadVbo!);
+        gl.enableVertexAttribArray(prog.aPos);
+        gl.vertexAttribPointer(prog.aPos, 2, gl.FLOAT, false, 8, 0);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.quadIbo!);
+        gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_INT, 0);
+      });
     };
 
     const drawOverlay = (ov: OverlayPrimitive): void => {
@@ -1319,6 +1449,21 @@ export class WebGLBackend implements RenderBackend {
         }
       }
     }
+
+    if (targets && currentTex && this.quadVbo && this.quadIbo) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.disable(gl.BLEND);
+      const blit = this.programs.blit;
+      gl.useProgram(blit.program);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, currentTex);
+      gl.uniform1i(blit.uTex, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.quadVbo);
+      gl.enableVertexAttribArray(blit.aPos);
+      gl.vertexAttribPointer(blit.aPos, 2, gl.FLOAT, false, 8, 0);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.quadIbo);
+      gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_INT, 0);
+    }
   }
 
   private getCachedRectStrokeMesh(
@@ -1380,6 +1525,7 @@ export class WebGLBackend implements RenderBackend {
     this.disposed = true;
     const gl = this.ctxState?.gl;
     if (gl) {
+      this.destroyOverlayTargets();
       for (const m of this.trackedMeshes) {
         gl.deleteBuffer(m.vbo);
         gl.deleteBuffer(m.ibo);
@@ -1400,6 +1546,8 @@ export class WebGLBackend implements RenderBackend {
         gl.deleteProgram(this.programs.solid.program);
         gl.deleteProgram(this.programs.gradient.program);
         gl.deleteProgram(this.programs.image.program);
+        gl.deleteProgram(this.programs.overlay.program);
+        gl.deleteProgram(this.programs.blit.program);
       }
     }
     this.meshCache = new WeakMap();
