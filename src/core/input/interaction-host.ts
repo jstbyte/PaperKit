@@ -109,6 +109,9 @@ export class InteractionHost {
   private readonly dropTargets = new Map<string, DropTarget>();
   private readonly transformPolicies = new Set<NodeTransformCapabilityPolicy>();
   private activeHoveredDropTargetId: string | null = null;
+  private nodePinchActive = false;
+  private touchNodeGestureActive = false;
+  private touchOneFingerPanActive = false;
 
   /** Register a modal `InteractionMode` and return an unregister callback. */
   registerMode(mode: InteractionMode): () => void {
@@ -295,5 +298,35 @@ export class InteractionHost {
   /** Set or clear the marquee selection rectangle in canvas coordinates. */
   setMarqueeRect(rect: Rect2D | null): void {
     this.marqueeRect$.set(rect);
+  }
+
+  /** Whether `gesturesPlugin` currently owns an active 2-finger node pinch. */
+  get isNodePinchActive(): boolean {
+    return this.nodePinchActive;
+  }
+
+  /** Track whether `gesturesPlugin` currently owns an active 2-finger node pinch. */
+  setNodePinchActive(active: boolean): void {
+    this.nodePinchActive = active;
+  }
+
+  /** Whether `gesturesPlugin` currently owns an active touch node transform gesture. */
+  get isTouchNodeGestureActive(): boolean {
+    return this.touchNodeGestureActive;
+  }
+
+  /** Track whether `gesturesPlugin` currently owns an active touch node transform gesture. */
+  setTouchNodeGestureActive(active: boolean): void {
+    this.touchNodeGestureActive = active;
+  }
+
+  /** Whether `zoomPanPlugin` has 1-finger touch viewport panning enabled. */
+  get isTouchOneFingerPanActive(): boolean {
+    return this.touchOneFingerPanActive;
+  }
+
+  /** Track whether `zoomPanPlugin` has 1-finger touch viewport panning enabled. */
+  setTouchOneFingerPanActive(active: boolean): void {
+    this.touchOneFingerPanActive = active;
   }
 }

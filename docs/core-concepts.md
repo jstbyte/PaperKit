@@ -73,6 +73,16 @@ engine.assets.updateMaskPixels(targetMaskId, (data) => {
 ```
 
 5. `HistoryManager` retains assets across every undo/redo snapshot (recursing into `GroupNode`s). When a snapshot is evicted (`maxHistory`, default `50`) and the asset is no longer in live state, `refCount` reaches `0` and `bitmap.close?.()` runs automatically.
+6. Use `generateImageMipmaps` / `registerImageWithMipmaps` (`paperkit/core`) to decode `Blob` / `ImageBitmap` / RGBA sources and build descending preview mipmap pyramids off the main thread in `mipmap-worker` (with automatic main-thread fallback when `Worker` or `OffscreenCanvas` is absent):
+
+```ts
+import { registerImageWithMipmaps } from 'paperkit/core';
+
+const assetId = await registerImageWithMipmaps(engine.assets, fileBlob, {
+  minEdge: 128,
+  maxPreviewEdge: 2048,
+});
+```
 
 ---
 

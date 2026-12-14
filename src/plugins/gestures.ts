@@ -73,6 +73,9 @@ type ActiveGesture =
       readonly startSnapshot: DocumentState;
       readonly initialNodes: readonly SceneNode[];
       moved: boolean;
+    }
+  | {
+      readonly kind: 'viewport-pinch';
     };
 
 function scaleGroupChildren(
@@ -142,12 +145,29 @@ export function gesturesPlugin(
       };
 
       ctx.track(clearStagger);
+      ctx.track(() => {
+        ctx.interaction.setNodePinchActive(false);
+        ctx.interaction.setTouchNodeGestureActive(false);
+      });
+
+      const syncTouchFlags = (g: ActiveGesture | null): void => {
+        ctx.interaction.setNodePinchActive(g?.kind === 'pinch');
+        ctx.interaction.setTouchNodeGestureActive(
+          g !== null && g.kind !== 'marquee' && g.kind !== 'viewport-pinch',
+        );
+      };
 
       const capabilityPolicy = (node: SceneNode, state?: DocumentState) =>
         ctx.interaction.getNodeCapabilities(node, ctx.nodes, state ?? ctx.doc.state$.get());
 
       const finishGesture = (dropPt?: Point2D, allowDrop: boolean = true): void => {
         if (!active) return;
+        if (active.kind === 'viewport-pinch') {
+          active = null;
+          syncTouchFlags(null);
+          ctx.interaction.setCursor('default');
+          return;
+        }
         if (active.kind === 'marquee') {
           ctx.interaction.setMarqueeRect(null);
         } else {
@@ -170,6 +190,7 @@ export function gesturesPlugin(
           }
         }
         active = null;
+        syncTouchFlags(null);
         ctx.interaction.setCursor('default');
       };
 
@@ -183,10 +204,14 @@ export function gesturesPlugin(
         if (e.pointerType === 'touch') {
           touchPts.set(e.pointerId, e.canvasPt);
           if (touchPts.size === 2) {
-            if (active && active.kind === 'drag' && active.moved) {
+            if (active?.kind === 'marquee') {
+              ctx.interaction.setMarqueeRect(null);
+            } else if (active && active.kind === 'drag' && active.moved) {
               ctx.doc.commitSnapshot(active.startSnapshot);
+              ctx.interaction.clearDragHover();
             }
             active = null;
+            syncTouchFlags(null);
             clearStagger();
 
             const pts = Array.from(touchPts.values());
@@ -220,7 +245,10 @@ export function gesturesPlugin(
                 initialNodes: pinchTargets,
                 moved: false,
               };
+            } else {
+              active = { kind: 'viewport-pinch' };
             }
+            syncTouchFlags(active);
             return;
           }
           if (staggerBlocked) return;
@@ -240,6 +268,9 @@ export function gesturesPlugin(
         );
 
         if (hit.kind === 'none') {
+          if (e.pointerType === 'touch' && ctx.interaction.isTouchOneFingerPanActive) {
+            return;
+          }
           const initialSelection = e.shiftKey ? doc.selectedIds : [];
           if (!e.shiftKey) ctx.doc.setSelection([]);
           active = {
@@ -248,6 +279,7 @@ export function gesturesPlugin(
             additive: e.shiftKey,
             initialSelection,
           };
+          syncTouchFlags(active);
           ctx.interaction.setMarqueeRect({
             x: e.canvasPt.x,
             y: e.canvasPt.y,
@@ -276,6 +308,7 @@ export function gesturesPlugin(
             initialBounds: bounds,
             moved: false,
           };
+          syncTouchFlags(active);
           return;
         }
 
@@ -304,6 +337,7 @@ export function gesturesPlugin(
             initialNodes: targets,
             moved: false,
           };
+          syncTouchFlags(active);
           return;
         }
 
@@ -336,6 +370,7 @@ export function gesturesPlugin(
           duplicated: false,
           moved: false,
         };
+        syncTouchFlags(active);
         ctx.interaction.setCursor(e.altKey ? 'copy' : 'move');
       };
 
@@ -348,6 +383,9 @@ export function gesturesPlugin(
 
         if (e.pointerType === 'touch' && touchPts.has(e.pointerId)) {
           touchPts.set(e.pointerId, e.canvasPt);
+          if (active?.kind === 'viewport-pinch') {
+            return;
+          }
           if (active?.kind === 'pinch' && touchPts.size === 2) {
             const pinch = active;
             const pts = Array.from(touchPts.values());
@@ -687,7 +725,7 @@ export function gesturesPlugin(
 
         if (e.pointerType === 'touch') {
           touchPts.delete(e.pointerId);
-          if (active?.kind === 'pinch') {
+          if (active?.kind === 'pinch' || active?.kind === 'viewport-pinch') {
             if (touchPts.size === 1) {
               startStagger();
             }

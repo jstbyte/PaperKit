@@ -18,6 +18,7 @@ import {
   shapesPlugin,
   snapPlugin,
   transformPlugin,
+  zoomPanPlugin,
 } from '../../src/plugins/index.ts';
 
 function makePointer(
@@ -262,6 +263,80 @@ describe('gesturesPlugin', () => {
     expect(afterPinchAttempt.width).toBe(80);
     expect(afterPinchAttempt.rotationDeg).toBe(0);
 
+    engine.dispose();
+  });
+
+  it('arbitrates 2-finger pinch between gesturesPlugin (node pinch) and zoomPanPlugin (viewport pinch + stagger)', () => {
+    vi.useFakeTimers();
+    const engine = createPaperEngine([
+      zoomPanPlugin(),
+      gesturesPlugin({ staggerMs: 500 }),
+    ]);
+    engine.viewport.setViewportSize(800, 600);
+    engine.viewport.setTransform(1, 0, 0);
+
+    const rect = createDefaultShapeNode('rect', {
+      id: 'r-pinch',
+      x: 100,
+      y: 100,
+      width: 100,
+      height: 100,
+    });
+    engine.doc.addNodes([rect], false);
+    engine.doc.setSelection(['r-pinch']);
+
+    // 1. With node selected, gesturesPlugin owns 2-finger pinch and viewport zoom stays at 1
+    const n1Down = makePointer(120, 150, { pointerId: 1, pointerType: 'touch' });
+    const n2Down = makePointer(180, 150, { pointerId: 2, pointerType: 'touch' });
+    engine.commands.execute('zoomPan.touchPointerDown', n1Down);
+    engine.commands.execute('gestures.pointerDown', n1Down);
+    engine.commands.execute('zoomPan.touchPointerDown', n2Down);
+    engine.commands.execute('gestures.pointerDown', n2Down);
+
+    const n2Move = makePointer(240, 150, { pointerId: 2, pointerType: 'touch' });
+    engine.commands.execute('zoomPan.touchPointerMove', n2Move);
+    engine.commands.execute('gestures.pointerMove', n2Move);
+
+    expect(engine.viewport.zoom).toBe(1);
+    expect(engine.doc.state$.get().nodes[0].width).toBeGreaterThan(100);
+
+    const n2Up = makePointer(240, 150, { pointerId: 2, pointerType: 'touch', buttons: 0 });
+    const n1Up = makePointer(120, 150, { pointerId: 1, pointerType: 'touch', buttons: 0 });
+    engine.commands.execute('zoomPan.touchPointerUp', n2Up);
+    engine.commands.execute('gestures.pointerUp', n2Up);
+    engine.commands.execute('zoomPan.touchPointerUp', n1Up);
+    engine.commands.execute('gestures.pointerUp', n1Up);
+
+    // 2. On empty canvas (no selection, nothing under midpoint), viewport pinches cleanly and 500ms stagger prevents marquee on lift
+    engine.doc.setSelection([]);
+    const e1Down = makePointer(400, 300, { pointerId: 3, pointerType: 'touch' });
+    const e2Down = makePointer(500, 300, { pointerId: 4, pointerType: 'touch' });
+    engine.commands.execute('gestures.pointerDown', e1Down);
+    engine.commands.execute('zoomPan.touchPointerDown', e1Down);
+    engine.commands.execute('gestures.pointerDown', e2Down);
+    engine.commands.execute('zoomPan.touchPointerDown', e2Down);
+    expect(engine.interaction.marqueeRect$.get()).toBeNull();
+
+    const e2Move = makePointer(600, 300, { pointerId: 4, pointerType: 'touch' });
+    engine.commands.execute('gestures.pointerMove', e2Move);
+    engine.commands.execute('zoomPan.touchPointerMove', e2Move);
+    expect(engine.viewport.zoom).toBeCloseTo(2, 4);
+
+    // Lift finger 4, move finger 3 within stagger window -> must not start marquee or drag
+    const e2Up = makePointer(600, 300, { pointerId: 4, pointerType: 'touch', buttons: 0 });
+    engine.commands.execute('gestures.pointerUp', e2Up);
+    engine.commands.execute('zoomPan.touchPointerUp', e2Up);
+    const e1StaggerMove = makePointer(450, 350, { pointerId: 3, pointerType: 'touch' });
+    engine.commands.execute('gestures.pointerMove', e1StaggerMove);
+    engine.commands.execute('zoomPan.touchPointerMove', e1StaggerMove);
+    expect(engine.interaction.marqueeRect$.get()).toBeNull();
+
+    vi.advanceTimersByTime(500);
+    const e1Up = makePointer(450, 350, { pointerId: 3, pointerType: 'touch', buttons: 0 });
+    engine.commands.execute('gestures.pointerUp', e1Up);
+    engine.commands.execute('zoomPan.touchPointerUp', e1Up);
+
+    vi.useRealTimers();
     engine.dispose();
   });
 });

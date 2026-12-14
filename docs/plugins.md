@@ -26,13 +26,16 @@ Exposes undo/redo commands and standard keyboard shortcuts (ignoring editable DO
 ---
 
 ## `zoomPanPlugin(options?)` (`paperkit/plugins/zoom-pan`)
-Provides camera zoom/fit commands and optional wheel zoom + `Space`/middle-mouse pan on `options.target`.
+Provides camera zoom/fit commands, optional wheel zoom + `Space`/middle-mouse pan on `options.target`, and 2-finger touch viewport pan/pinch-zoom (plus opt-in 1-finger touch pan) that arbitrates cleanly with `gesturesPlugin`.
 
-- **Options:** `{ target?: EventTarget; zoomStep?: number; wheelSensitivity?: number; fitPaddingPx?: number }`
+- **Options:** `{ target?: EventTarget; zoomStep?: number; wheelSensitivity?: number; fitPaddingPx?: number; enableTouchPinch?: boolean; enableOneFingerPan?: boolean }`
 - **Commands:**
   - `'zoom.in'(): void`
   - `'zoom.out'(): void`
   - `'view.fit'(pageId?: string): void` (fits target page, or union node bounds in `'infinite'` mode)
+  - `'zoomPan.touchPointerDown'(e: PointerInputEvent): void`
+  - `'zoomPan.touchPointerMove'(e: PointerInputEvent): void`
+  - `'zoomPan.touchPointerUp'(e: PointerInputEvent): void`
 
 ---
 
@@ -79,7 +82,7 @@ Packs selected or page nodes onto shelves via `packRects` without overlap.
 ---
 
 ## `gesturesPlugin(options?)` (`paperkit/plugins/gestures`)
-Generalized pointer & touch gesture engine supporting marquee selection, drag (`Shift` axis lock, `Alt` duplicate-drag, `SnapProvider`, priority-ordered `DropTarget` move/leave/`dropNodeAt` dispatch), edge/corner resize (preserving `flipX`/`flipY` and group child scaling), mouse outer-corner rotation, 2-finger pinch/rotate with `500ms` stagger protection, per-node capability enforcement (`canDrag`/`canResize`/`canRotate`/`canPinch`), and live `interaction.cursor$` hints.
+Generalized pointer & touch gesture engine supporting marquee selection, drag (`Shift` axis lock, `Alt` duplicate-drag, `SnapProvider`, priority-ordered `DropTarget` move/leave/`dropNodeAt` dispatch), edge/corner resize (preserving `flipX`/`flipY` and group child scaling), mouse outer-corner rotation, 2-finger node pinch/rotate with `500ms` stagger protection (yielding cleanly to `zoomPanPlugin` viewport pan/pinch when no pinchable node is targeted, without leaving an active marquee or triggering single-finger drag during stagger), per-node capability enforcement (`canDrag`/`canResize`/`canRotate`/`canPinch`), and live `interaction.cursor$` hints.
 
 - **Options:** `{ target?: EventTarget; staggerMs?: number }`
 - **Commands (for headless / custom event piping):**

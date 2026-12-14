@@ -2,27 +2,29 @@
 
 ## Choosing a Render Backend
 
-`paperkit/core` has zero dependency on WebGPU or WebGL2. You attach any `RenderBackend` via `engine.attachRenderer(canvas, backend, dpr?)`:
+`paperkit/core` has zero dependency on WebGPU or WebGL2. You attach any `RenderBackend` via `engine.attachRenderer(canvas, backend, dprOrOptions?)` (`number` or `AttachRendererOptions`: `{ dpr?, maxDpr? }`):
 
-### Automatic Probe (`createAutoBackend`)
+### Automatic Probe (`createAutoBackend`) & Mobile Profile (`detectMobileProfile`)
 
 ```ts
-import { createAutoBackend } from 'paperkit';
+import { createAutoBackend, detectMobileProfile } from 'paperkit';
 import { createWebGPUBackend } from 'paperkit/webgpu';
 import { createWebGLBackend } from 'paperkit/webgl';
 
+const profile = detectMobileProfile(); // { isMobile, recommendedMaxDpr, recommendedSampleCount }
 const backend = await createAutoBackend({
   canvas,
   assets: engine.assets,
   registry: engine.nodes,
-  webgpu: () => createWebGPUBackend({ sampleCount: 4 }),
+  mobileOptimize: true, // default: uses recommendedSampleCount (1 on mobile, 4 on desktop)
   webgl: () => createWebGLBackend({ antialias: true }), // omit for WebGPU-only builds
 });
 
-await engine.attachRenderer(canvas, backend);
+await engine.attachRenderer(canvas, backend, { maxDpr: profile.recommendedMaxDpr });
 ```
 
 - `createAutoBackend` never imports `paperkit/webgl` statically. If you omit `webgl`, WebGL code is completely excluded from your bundle.
+- `detectMobileProfile()` safely inspects `navigator` (working in Node, Workers, and browsers) and recommends `maxDpr: 2` and `sampleCount: 1` on mobile/touch devices (`4` on desktop).
 - Passing `assets: engine.assets` and `registry: engine.nodes` avoids redundant re-initialization when calling `engine.attachRenderer(canvas, backend)`.
 
 ### Handling Device / Context Loss
@@ -41,7 +43,7 @@ Normal `backend.dispose()` calls do **not** trigger `onDeviceLost`.
 - **Vector parity:** `PathNode`, `ShapeNode`, and overlays use `tessellateFill` / `tessellateStroke` (`WeakMap`-cached in `getCachedNodeMesh`) so WebGPU (4x MSAA) and WebGL2 render identical triangle geometry, including 8 selection resize handles (controlled via `SelectionOverlayState.showHandles`) and `'path'` `fillRule` (`'nonzero' | 'evenodd'`).
 - **Clear color & overlays:** Both backends accept `clearColor` (`ClearColorInput`, including transparent `[0, 0, 0, 0]` or per-frame `frame.clearColor`) and render declarative `'rect'`, `'line'`, `'polyline'`, `'path'`, `'circle'`, `'image'` (`assetId` or inline `bitmap`), and `'text'` (`OverlayPrimitive`) items across `'canvas'` and `'screen'` spaces.
 - **Zero-leak transient staging:** Dynamic overlays (`surfacePlugin`, `snapPlugin`, `penPlugin`, `shapesPlugin`, marquee, selection boxes) stream through reusable transient vertex/index buffers and bounded LRU bitmap/feathered-mask caches without allocating new `GPUBuffer` or `WebGLBuffer` handles per frame.
-- **Image pipeline:** Both backends support `selectPreviewBitmap` mipmap selection (`ImageAsset.mipmaps`), `256x1` RGBA8 filter LUTs (`curves` + `color`), saturation grading, normalized `crop` (including out-of-bounds padding), projective `homography`, Gaussian-feathered alpha `mask` (`feather`, `inverted`), `backgroundColor`, and hardware blend modes (`normal`, `multiply`, `screen`; `overlay` falls back to `normal` in v1 hardware passes).
+- **Image pipeline & bounded texture LRU:** Both backends support `selectPreviewBitmap` mipmap selection (`ImageAsset.mipmaps`), `256x1` RGBA8 filter LUTs (`curves` + `color`), saturation grading, normalized `crop` (including out-of-bounds padding), projective `homography`, Gaussian-feathered alpha `mask` (`feather`, `inverted`), `backgroundColor`, and hardware blend modes (`normal`, `multiply`, `screen`; `overlay` falls back to `normal` in v1 hardware passes). Cached image textures enforce an LRU byte budget (`maxImageTextureBytes`, default `128 MB`) with deferred post-`queue.submit` destruction in WebGPU so bound textures are never destroyed mid-frame.
 
 ---
 
@@ -55,9 +57,12 @@ const pdfBytes = await exportDocumentPdf(engine.doc.state$.get(), engine.assets,
   includeBackground: true,
   imageFormat: 'png',    // default 'png': 100% lossless deflate-compressed RGBA PNG for print fidelity
   embedMetadata: true,   // embeds serialized PaperKit document JSON + original uncropped CoW assets
+  useWorker: true,       // default: offloads PDF assembly to pdf-worker when Worker is available
 });
 
-const importedDoc = await importDocumentPdf(pdfBytes, freshAssets);
+const importedDoc = await importDocumentPdf(pdfBytes, freshAssets, {
+  useWorker: true,       // default: parses PDF & decodes embedded PNGs inside pdf-worker
+});
 ```
 
 Requires optional peer dependency `pdf-lib`:
@@ -65,6 +70,7 @@ Requires optional peer dependency `pdf-lib`:
 - Emits native PDF vector operators (`m`, `l`, `c`, `h`, `f`/`S`/`B`) for `PathNode`, `ShapeNode`, and `CustomNode.computeLocalPath` — vectors are never rasterized.
 - Embeds `ImageNode`s losslessly by default (`imageFormat: 'png'`) using `CompressionStream('deflate')` + PDF `FlateDecode` (`imageFormat: 'jpeg'` is strictly opt-in for non-print previews when `OffscreenCanvas` is present), applies out-of-bounds `crop` padding, projective `homography`, LUT filters, and feathered `mask`s (`renderImageNodeToRgba`), and deduplicates identical rendered instances across the PDF.
 - When `embedMetadata: true`, attaches `paperkit-document.json`, `paperkit-assets-manifest.json`, and lossless PNG/binary original CoW assets inside the PDF so `importDocumentPdf` can reconstruct all layers, crops, LUT filters, masks, homographies, Bezier paths, groups, pages, and DPI with zero loss (plain external PDFs without metadata fall back to `PageSurface` reconstruction at `options.dpi`, or reject when `{ requireMetadata: true }`).
+- Both `exportDocumentPdf` and `importDocumentPdf` offload work to a dedicated Web Worker (`pdf-worker`) when `useWorker !== false` and `Worker` is available (transferring cloned buffers without detaching caller bitmaps and falling back cleanly to the main thread if Worker spawning fails under CSP).
 
 ---
 

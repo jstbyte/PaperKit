@@ -1,4 +1,4 @@
-import { AssetStore } from '../core/assets/asset-store.ts';
+import type { AssetStore } from '../core/assets/asset-store.ts';
 import {
   computeNodesBounds,
   shapeNodeToPathCommands,

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createPaperEngine } from '../../src/core/plugins/engine.ts';
+import type { PointerInputEvent } from '../../src/core/input/interaction-host.ts';
 import {
   createDefaultImageNode,
   createDefaultPageSurface,
@@ -8,6 +9,7 @@ import {
 import { surfacePlugin } from '../../src/plugins/surface.ts';
 import { historyPlugin } from '../../src/plugins/history.ts';
 import { zoomPanPlugin } from '../../src/plugins/zoom-pan.ts';
+import { gesturesPlugin } from '../../src/plugins/gestures.ts';
 import { snapPlugin } from '../../src/plugins/snap.ts';
 import { selectPlugin } from '../../src/plugins/select.ts';
 import { alignPlugin } from '../../src/plugins/align.ts';
@@ -88,6 +90,70 @@ describe('core plugins part 1', () => {
     engine.commands.execute('zoom.out');
     expect(engine.viewport.zoom).toBeCloseTo(beforeZoom, 3);
     engine.dispose();
+  });
+
+  it('zoomPanPlugin pans & pinch-zooms viewport around live midpoint with 2 touch pointers and supports enableOneFingerPan', () => {
+    const makeTouch = (
+      pointerId: number,
+      x: number,
+      y: number,
+      buttons = 1,
+    ): PointerInputEvent => ({
+      pointerId,
+      pointerType: 'touch',
+      clientX: x,
+      clientY: y,
+      canvasPt: { x, y },
+      button: 0,
+      buttons,
+      shiftKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+    });
+
+    const engine = createPaperEngine([gesturesPlugin(), zoomPanPlugin()]);
+    engine.viewport.setViewportSize(800, 600);
+    engine.viewport.setTransform(1, 0, 0);
+
+    // 2 fingers on empty canvas: (100, 100) and (200, 100) -> midpoint (150, 100), dist 100
+    const p1Down = makeTouch(1, 100, 100);
+    const p2Down = makeTouch(2, 200, 100);
+    engine.commands.execute('gestures.pointerDown', p1Down);
+    engine.commands.execute('zoomPan.touchPointerDown', p1Down);
+    engine.commands.execute('gestures.pointerDown', p2Down);
+    engine.commands.execute('zoomPan.touchPointerDown', p2Down);
+
+    // Move apart 2x and translate midpoint to (220, 130): (120, 130) and (320, 130)
+    const p1Move = makeTouch(1, 120, 130);
+    const p2Move = makeTouch(2, 320, 130);
+    engine.commands.execute('gestures.pointerMove', p1Move);
+    engine.commands.execute('zoomPan.touchPointerMove', p1Move);
+    engine.commands.execute('gestures.pointerMove', p2Move);
+    engine.commands.execute('zoomPan.touchPointerMove', p2Move);
+
+    expect(engine.viewport.zoom).toBeCloseTo(2, 4);
+    // Canvas point (150, 100) under initial midpoint must map to new screen midpoint (220, 130)
+    const mapped = engine.viewport.canvasToScreen({ x: 150, y: 100 });
+    expect(mapped.x).toBeCloseTo(220, 3);
+    expect(mapped.y).toBeCloseTo(130, 3);
+    expect(engine.interaction.marqueeRect$.get()).toBeNull();
+
+    engine.commands.execute('gestures.pointerUp', makeTouch(1, 120, 130, 0));
+    engine.commands.execute('zoomPan.touchPointerUp', makeTouch(1, 120, 130, 0));
+    engine.commands.execute('gestures.pointerUp', makeTouch(2, 320, 130, 0));
+    engine.commands.execute('zoomPan.touchPointerUp', makeTouch(2, 320, 130, 0));
+    engine.dispose();
+
+    // enableOneFingerPan: true pans viewport on 1-finger drag
+    const panEngine = createPaperEngine([zoomPanPlugin({ enableOneFingerPan: true })]);
+    panEngine.viewport.setTransform(1, 0, 0);
+    panEngine.commands.execute('zoomPan.touchPointerDown', makeTouch(5, 50, 60));
+    panEngine.commands.execute('zoomPan.touchPointerMove', makeTouch(5, 90, 110));
+    panEngine.commands.execute('zoomPan.touchPointerUp', makeTouch(5, 90, 110, 0));
+    expect(panEngine.viewport.panX).toBe(40);
+    expect(panEngine.viewport.panY).toBe(50);
+    panEngine.dispose();
   });
 
   it('snapPlugin snaps dragged bounds to margin and sibling center, emits guides, and clears guides', () => {

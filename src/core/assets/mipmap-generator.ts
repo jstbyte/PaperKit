@@ -272,15 +272,22 @@ async function runMipmapsInWorker(
       if (!data || data.id !== reqId) return;
       cleanup();
       if (data.ok) {
-        const resolvedBitmap: BitmapLike =
-          data.bitmap ??
-          (isRgbaInput(source)
-            ? {
-                width: source.width,
-                height: source.height,
-                data: source.data instanceof Uint8Array ? source.data : new Uint8Array(source.data),
-              }
-            : source);
+        let resolvedBitmap: BitmapLike;
+        if (data.bitmap) {
+          resolvedBitmap = data.bitmap;
+        } else if (isRgbaInput(source)) {
+          const raw: BitmapLike & { readonly data: Uint8Array } = {
+            width: source.width,
+            height: source.height,
+            data: source.data instanceof Uint8Array ? source.data : new Uint8Array(source.data),
+          };
+          resolvedBitmap = raw;
+        } else if (!isBlob(source)) {
+          resolvedBitmap = source;
+        } else {
+          reject(new Error('Mipmap worker did not return decoded bitmap'));
+          return;
+        }
         resolve({ bitmap: resolvedBitmap, mipmaps: data.mipmaps });
       } else {
         reject(new Error(data.error));
