@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import { Observable, batch } from '../../src/core/observable.ts';
 import { AssetStore, selectPreviewBitmap } from '../../src/core/assets/asset-store.ts';
+import {
+  generateImageMipmaps,
+  registerImageWithMipmaps,
+} from '../../src/core/assets/mipmap-generator.ts';
 import { featherMaskAlpha, featherMaskRgba } from '../../src/core/render/mask-feather.ts';
 import {
   createDefaultImageNode,
@@ -233,6 +237,91 @@ describe('SceneNode helpers & NodeTypeRegistry', () => {
     const elapsedMs = performance.now() - t0;
     expect(elapsedMs).toBeLessThan(150);
     expect(bigFeathered.alpha.every((v) => Number.isFinite(v) && v >= 0 && v <= 1)).toBe(true);
+
+    store.clear();
+  });
+
+  it('generateImageMipmaps builds descending mipmaps above minEdge from RGBA buffer with useWorker: false', async () => {
+    const rgba = new Uint8Array(800 * 600 * 4).fill(200);
+    const result = await generateImageMipmaps(
+      { width: 800, height: 600, data: rgba },
+      { minEdge: 128, useWorker: false },
+    );
+
+    expect(result.bitmap.width).toBe(800);
+    expect(result.bitmap.height).toBe(600);
+    expect(result.mipmaps.map((m) => [m.width, m.height])).toEqual([
+      [400, 300],
+      [200, 150],
+    ]);
+  });
+
+  it('registerImageWithMipmaps dispatches to Worker when available and falls back cleanly when Worker is absent', async () => {
+    const store = new AssetStore();
+    const origWorker = globalThis.Worker;
+    const origOffscreen = globalThis.OffscreenCanvas;
+    let terminated = false;
+    let posted: unknown = null;
+
+    class MockWorker {
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      addEventListener(type: string, cb: (ev: MessageEvent) => void) {
+        if (type === 'message') this.onmessage = cb;
+      }
+      removeEventListener() {}
+      postMessage(msg: { id: number }) {
+        posted = msg;
+        const fullBmp = { width: 512, height: 512, close: vi.fn() };
+        const mip1 = { width: 256, height: 256, close: vi.fn() };
+        const mip2 = { width: 128, height: 128, close: vi.fn() };
+        queueMicrotask(() => {
+          this.onmessage?.({
+            data: { id: msg.id, ok: true, bitmap: fullBmp, mipmaps: [mip1, mip2] },
+          } as MessageEvent);
+        });
+      }
+      terminate() {
+        terminated = true;
+      }
+    }
+
+    globalThis.Worker = MockWorker as unknown as typeof Worker;
+    globalThis.OffscreenCanvas = class {} as unknown as typeof OffscreenCanvas;
+
+    try {
+      const id = await registerImageWithMipmaps(
+        store,
+        { width: 512, height: 512, data: new Uint8Array(512 * 512 * 4).fill(128) },
+        {
+          name: 'worker-img.png',
+          mimeType: 'image/png',
+          workerFactory: () => new MockWorker() as unknown as Worker,
+        },
+      );
+      expect(posted).not.toBeNull();
+      expect(terminated).toBe(true);
+      const asset = store.getImage(id)!;
+      expect(asset.width).toBe(512);
+      expect(asset.mipmaps?.length).toBe(2);
+      expect(asset.name).toBe('worker-img.png');
+      expect(asset.mimeType).toBe('image/png');
+    } finally {
+      globalThis.Worker = origWorker;
+      globalThis.OffscreenCanvas = origOffscreen;
+    }
+
+    // Fallback when Worker is absent
+    const fallbackId = await registerImageWithMipmaps(
+      store,
+      { width: 512, height: 512, data: new Uint8Array(512 * 512 * 4).fill(64) },
+      { minEdge: 128 },
+    );
+    const fallbackAsset = store.getImage(fallbackId)!;
+    expect(fallbackAsset.width).toBe(512);
+    expect(fallbackAsset.mipmaps?.map((m) => [m.width, m.height])).toEqual([
+      [256, 256],
+      [128, 128],
+    ]);
 
     store.clear();
   });

@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createPaperEngine } from '../../src/core/plugins/engine.ts';
+import { selectPreviewBitmap } from '../../src/core/assets/asset-store.ts';
+import { registerImageWithMipmaps } from '../../src/core/assets/mipmap-generator.ts';
 import {
   createDefaultDocumentState,
   createDefaultImageNode,
@@ -500,6 +502,31 @@ describe('headless Chromium GPU renderer parity', () => {
     decoded.close();
 
     ovBmp.close();
+    engine.dispose();
+  });
+
+  it('decodes a PNG Blob and generates mipmaps inside a real Web Worker', async () => {
+    const engine = createPaperEngine();
+    const osc = new OffscreenCanvas(512, 512);
+    const ctx = osc.getContext('2d')!;
+    ctx.fillStyle = '#2563eb';
+    ctx.fillRect(0, 0, 512, 512);
+    const blob = await osc.convertToBlob({ type: 'image/png' });
+
+    const assetId = await registerImageWithMipmaps(engine.assets, blob, {
+      minEdge: 128,
+      workerFactory: () =>
+        new Worker(new URL('../../src/core/assets/mipmap-worker.ts', import.meta.url), {
+          type: 'module',
+        }),
+    });
+    const asset = engine.assets.getImage(assetId)!;
+    expect(asset.bitmap.width).toBe(512);
+    expect(asset.bitmap.height).toBe(512);
+    expect(asset.mipmaps?.length).toBeGreaterThanOrEqual(2);
+    const preview = selectPreviewBitmap(asset, 64, 64);
+    expect(preview.width).toBeLessThanOrEqual(128);
+
     engine.dispose();
   });
 });

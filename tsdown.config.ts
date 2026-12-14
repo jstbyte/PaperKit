@@ -4,6 +4,7 @@ export default defineConfig({
   entry: {
     index: 'src/index.ts',
     'core/index': 'src/core/index.ts',
+    'core/assets/mipmap-worker': 'src/core/assets/mipmap-worker.ts',
     'utils/index': 'src/utils/index.ts',
     'utils/units': 'src/utils/units.ts',
     'utils/geo': 'src/utils/geo.ts',
