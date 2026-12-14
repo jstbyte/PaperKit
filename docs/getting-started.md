@@ -26,7 +26,7 @@ PaperKit uses `"type": "module"`, `"sideEffects": false`, and explicit ESM subpa
 | `paperkit/webgpu` | Primary WGSL WebGPU `RenderBackend` |
 | `paperkit/webgl` | Isolated, strippable WebGL2 `RenderBackend` fallback |
 | `paperkit/plugins` | Barrel for all 12 headless plugins (`paperkit/plugins/<name>`) |
-| `paperkit/export` | Multi-page vector PDF, `OffscreenCanvas` raster `Blob`, and `@page` print service |
+| `paperkit/export` | Multi-page lossless vector PDF export/import, `OffscreenCanvas` raster `Blob`, and `@page` print service |
 
 ---
 

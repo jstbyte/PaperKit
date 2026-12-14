@@ -52,9 +52,8 @@ import { exportDocumentPdf, importDocumentPdf } from 'paperkit/export';
 const pdfBytes = await exportDocumentPdf(engine.doc.state$.get(), engine.assets, {
   registry: engine.nodes,
   includeBackground: true,
-  imageFormat: 'auto',   // 'auto' embeds opaque photos via JPEG, transparent assets via compressed PNG
-  imageQuality: 0.88,
-  embedMetadata: true,   // embeds lossless PaperKit document JSON + original uncropped CoW assets
+  imageFormat: 'png',    // default 'png': 100% lossless deflate-compressed RGBA PNG for print fidelity
+  embedMetadata: true,   // embeds serialized PaperKit document JSON + original uncropped CoW assets
 });
 
 const importedDoc = await importDocumentPdf(pdfBytes, freshAssets);
@@ -63,8 +62,8 @@ const importedDoc = await importDocumentPdf(pdfBytes, freshAssets);
 Requires optional peer dependency `pdf-lib`:
 - Creates one PDF page per `PageSurface` in `'paged'` mode (or one union-bounds page in `'infinite'` mode) sized in exact typographic points via `pxToPt(px, doc.dpi)`.
 - Emits native PDF vector operators (`m`, `l`, `c`, `h`, `f`/`S`/`B`) for `PathNode`, `ShapeNode`, and `CustomNode.computeLocalPath` — vectors are never rasterized.
-- Encodes `ImageNode`s with `imageFormat: 'auto' | 'png' | 'jpeg'` (JPEG via `OffscreenCanvas` for opaque photos when available, deflate-compressed PNGs via Web `CompressionStream` otherwise) and deduplicates identical rendered instances across the PDF.
-- When `embedMetadata: true`, attaches `paperkit-document.json`, `paperkit-assets-manifest.json`, and original uncropped/unfiltered assets inside the PDF so `importDocumentPdf` can reconstruct all layers, crops, LUT filters, masks, homographies, Bezier paths, groups, pages, and DPI with zero loss (plain external PDFs without metadata fall back to `PageSurface` reconstruction at `options.dpi`).
+- Embeds `ImageNode`s losslessly by default (`imageFormat: 'png'`) using `CompressionStream('deflate')` + PDF `FlateDecode` (`imageFormat: 'jpeg'` is strictly opt-in for non-print previews when `OffscreenCanvas` is present), and deduplicates identical rendered instances across the PDF.
+- When `embedMetadata: true`, attaches `paperkit-document.json`, `paperkit-assets-manifest.json`, and lossless PNG/binary original CoW assets inside the PDF so `importDocumentPdf` can reconstruct all layers, crops, LUT filters, masks, homographies, Bezier paths, groups, pages, and DPI with zero loss (plain external PDFs without metadata fall back to `PageSurface` reconstruction at `options.dpi`, or reject when `{ requireMetadata: true }`).
 
 ---
 

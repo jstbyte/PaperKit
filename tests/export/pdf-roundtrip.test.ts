@@ -70,7 +70,7 @@ describe('PDF compression and lossless round-trip', () => {
     expect(decoded.data[3]).toBe(255);
   });
 
-  it('uses JPEG encoding for opaque images in auto mode when OffscreenCanvas is available and PNG for transparent images', async () => {
+  it('uses lossless PNG by default even when OffscreenCanvas is available, and uses opt-in JPEG only when requested on opaque images', async () => {
     const convertFormats: Array<{ type?: string; quality?: number }> = [];
     // Minimal 1x1 valid baseline JPEG so pdf-lib embedJpg succeeds.
     const TINY_JPEG = new Uint8Array([
@@ -131,11 +131,17 @@ describe('PDF compression and lossless round-trip', () => {
         ],
       });
 
-      const pdfBytes = await exportDocumentPdf(doc, assets, {
-        imageFormat: 'auto',
+      // Default must stay 100% lossless PNG (never invoke lossy JPEG encoder).
+      const losslessBytes = await exportDocumentPdf(doc, assets);
+      expect(losslessBytes.byteLength).toBeGreaterThan(100);
+      expect(convertFormats).toEqual([]);
+
+      // Explicit opt-in JPEG applies only to opaque images.
+      const optInBytes = await exportDocumentPdf(doc, assets, {
+        imageFormat: 'jpeg',
         imageQuality: 0.72,
       });
-      expect(pdfBytes.byteLength).toBeGreaterThan(100);
+      expect(optInBytes.byteLength).toBeGreaterThan(100);
       expect(convertFormats).toEqual([{ type: 'image/jpeg', quality: 0.72 }]);
     } finally {
       vi.unstubAllGlobals();

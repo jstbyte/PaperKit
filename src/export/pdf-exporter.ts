@@ -39,9 +39,13 @@ export interface PdfExportOptions {
   readonly pageIds?: readonly string[];
   readonly registry?: NodeTypeRegistry;
   readonly includeBackground?: boolean;
-  /** Preferred raster image encoding inside PDF (`'auto'` uses JPEG for opaque photos when `OffscreenCanvas` is available). Default `'auto'`. */
-  readonly imageFormat?: 'auto' | 'png' | 'jpeg';
-  /** JPEG encoding quality `[0..1]`. Default `0.88`. */
+  /**
+   * Raster image encoding inside PDF.
+   * - `'png'` (default): 100% lossless deflate-compressed RGBA PNG (`FlateDecode`) for print fidelity.
+   * - `'jpeg'`: opt-in lossy JPEG compression for opaque images when `OffscreenCanvas` is available.
+   */
+  readonly imageFormat?: 'png' | 'jpeg';
+  /** JPEG encoding quality `[0..1]` when `imageFormat: 'jpeg'`. Default `0.92`. */
   readonly imageQuality?: number;
   /** Embed serialized PaperKit document JSON and original CoW assets inside the PDF for lossless `importDocumentPdf`. Default `false`. */
   readonly embedMetadata?: boolean;
@@ -150,7 +154,7 @@ function applyMaskAndBackgroundRgba(
 async function rasterizeImageNode(
   node: ImageNode,
   assets: AssetStore,
-  imageFormat: 'auto' | 'png' | 'jpeg',
+  imageFormat: 'png' | 'jpeg',
   imageQuality: number,
 ): Promise<EncodedPdfImage | null> {
   const asset = assets.getImage(node.assetId);
@@ -165,9 +169,7 @@ async function rasterizeImageNode(
       applyLutToRgba(cropped.data, lut, saturation);
     }
     applyMaskAndBackgroundRgba(cropped.data, cropped.width, cropped.height, node, assets);
-    const wantsJpeg =
-      imageFormat === 'jpeg' || (imageFormat === 'auto' && isRgbaOpaque(cropped.data));
-    if (wantsJpeg) {
+    if (imageFormat === 'jpeg' && isRgbaOpaque(cropped.data)) {
       const jpegBytes = await encodeJpegFromRgba(
         cropped.width,
         cropped.height,
@@ -204,7 +206,7 @@ async function rasterizeImageNode(
         sh,
       );
       let opaque = false;
-      if (node.filters.length > 0 || node.mask || node.backgroundColor || imageFormat === 'auto') {
+      if (node.filters.length > 0 || node.mask || node.backgroundColor || imageFormat === 'jpeg') {
         const imgData = ctx.getImageData(0, 0, sw, sh);
         if (node.filters.length > 0) {
           const lut = buildFilterLut(node.filters);
@@ -221,7 +223,7 @@ async function rasterizeImageNode(
         opaque = isRgbaOpaque(buf);
       }
 
-      const wantsJpeg = imageFormat === 'jpeg' || (imageFormat === 'auto' && opaque);
+      const wantsJpeg = imageFormat === 'jpeg' && opaque;
       const mimeType = wantsJpeg ? 'image/jpeg' : 'image/png';
       const blob = await canvas.convertToBlob({
         type: mimeType,
@@ -592,8 +594,8 @@ export async function exportDocumentPdf(
       if (imgNode.width > 0 && imgNode.height > 0) {
         const imgAsset = assets.getImage(imgNode.assetId);
         const maskAsset = imgNode.mask ? assets.getMask(imgNode.mask.assetId) : undefined;
-        const imageFormat = options.imageFormat ?? 'auto';
-        const imageQuality = Math.max(0.1, Math.min(1, options.imageQuality ?? 0.88));
+        const imageFormat = options.imageFormat ?? 'png';
+        const imageQuality = Math.max(0.1, Math.min(1, options.imageQuality ?? 0.92));
         const cacheKey = JSON.stringify([
           imgNode.assetId,
           imgAsset?.revision ?? 0,

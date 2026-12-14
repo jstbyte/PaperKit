@@ -11,6 +11,7 @@ Standalone, headless, framework-agnostic 2D layout, photo, vector, and document-
 - [Rendering & Export](docs/rendering-and-export.md) — WebGPU, strippable WebGL2, overlays, vector PDF, raster `Blob`, print
 - [Utilities Reference](docs/utils-reference.md) — `units`, `geo`, `matrix`, `bezier`, `path`, `tessellate`, `color`, `packer`
 - [Contributing](docs/contributing.md) — Layer boundaries, strict TS rules, TDD workflow, verification gates
+- `pnpm run docs:api` — Generates browsable TypeDoc HTML API reference into gitignored `docs/api/`
 
 ## Repository Layout
 
@@ -23,11 +24,12 @@ src/
     webgpu/            # Primary WGSL renderer (4x MSAA, dynamic uniforms, texture & mesh caches)
     webgl/             # Isolated, strippable WebGL2 fallback (zero inbound imports)
   plugins/             # 12 tree-shakeable headless plugins
-  export/              # Multi-page vector PDF (pdf-lib), OffscreenCanvas raster Blob, @page print
+  export/              # Multi-page lossless PDF export/import (pdf-lib), OffscreenCanvas raster, @page print
 scripts/
-  verify-exports.mjs   # Validates all 27 package.json "exports" (JS + .d.ts + ESM import)
+  verify-exports.mjs   # Validates all 27 package.json "exports" (JS + .d.ts + ESM + TS consumer)
   verify-strip-webgl.mjs # Verifies deleting src/renderers/webgl/ builds & passes non-WebGL tests
 tests/                 # Vitest unit/contract tests + Chromium GPU parity suite (tests/gpu/)
+typedoc.json           # TypeDoc configuration outputting generated HTML into docs/api/ (gitignored)
 ```
 
 ## Developer Commands
