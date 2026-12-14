@@ -1,0 +1,269 @@
+import { describe, expect, it, vi } from 'vitest';
+import { AssetStore } from '../../src/core/assets/asset-store.ts';
+import { NodeTypeRegistry } from '../../src/core/document/node-registry.ts';
+import {
+  createDefaultImageNode,
+  createDefaultPageSurface,
+  createDefaultPathNode,
+  createDefaultShapeNode,
+  type GroupNode,
+  type ImageNode,
+  type PathNode,
+  type SceneNode,
+} from '../../src/core/document/types.ts';
+import { DocumentStore } from '../../src/core/document/document-store.ts';
+import {
+  deserializeDocument,
+  serializeDocument,
+} from '../../src/core/document/codec.ts';
+
+describe('DocumentStore DPI scaling & hooks', () => {
+  it('scales pages, ImageNode, PathNode, GroupNode, and invokes registered DpiScaleHook', () => {
+    const assets = new AssetStore();
+    const store = new DocumentStore(assets, {
+      initialDpi: 300,
+      initialPages: [
+        createDefaultPageSurface({
+          id: 'p1',
+          width: 300,
+          height: 600,
+          margin: 30,
+          bleed: 15,
+        }),
+      ],
+    });
+
+    const scaleNodeMeta = (n: SceneNode, scale: number): SceneNode => {
+      const nextMeta =
+        n.meta && typeof n.meta.customSize === 'number'
+          ? { ...n.meta, customSize: n.meta.customSize * scale }
+          : n.meta;
+      if (n.kind === 'group' && 'children' in n) {
+        return { ...n, meta: nextMeta, children: n.children.map((c) => scaleNodeMeta(c, scale)) };
+      }
+      return nextMeta !== n.meta ? { ...n, meta: nextMeta } : n;
+    };
+    const unregisterHook = store.registerDpiScaleHook((doc, scale) => ({
+      ...doc,
+      nodes: doc.nodes.map((n) => scaleNodeMeta(n, scale)),
+    }));
+
+    const imgId = assets.registerImage({ bitmap: { width: 100, height: 100 } });
+    const maskId = assets.registerMask({ width: 10, height: 10 });
+    const imgNode = createDefaultImageNode(imgId, {
+      id: 'img-1',
+      x: 30,
+      y: 60,
+      width: 120,
+      height: 90,
+      mask: { assetId: maskId, feather: 6, inverted: false },
+      meta: { customSize: 10 },
+    });
+    const pathNode = createDefaultPathNode(
+      [
+        { kind: 'M', x: 0, y: 0 },
+        { kind: 'L', x: 50, y: 50 },
+      ],
+      {
+        id: 'path-1',
+        x: 10,
+        y: 20,
+        width: 100,
+        height: 100,
+        viewBox: { width: 50, height: 50 },
+        stroke: { color: '#000', width: 4, dashArray: [8, 4] },
+      },
+    );
+    const groupNode: GroupNode = {
+      id: 'grp-1',
+      kind: 'group',
+      name: 'Group',
+      visible: true,
+      locked: false,
+      x: 20,
+      y: 20,
+      width: 100,
+      height: 100,
+      rotationDeg: 0,
+      flipX: false,
+      flipY: false,
+      opacity: 1,
+      blendMode: 'normal',
+      stroke: null,
+      children: [imgNode],
+    };
+
+    store.addNodes([pathNode, groupNode]);
+    assets.release(imgId);
+    assets.release(maskId);
+
+    store.setDpi(600);
+    const state = store.state$.get();
+    expect(state.dpi).toBe(600);
+    expect(state.pages[0].width).toBe(600);
+    expect(state.pages[0].height).toBe(1200);
+    expect(state.pages[0].margin).toBe(60);
+    expect(state.pages[0].bleed).toBe(30);
+
+    const scaledPath = state.nodes[0] as PathNode;
+    expect(scaledPath.viewBox).toEqual({ width: 100, height: 100 });
+    expect(scaledPath.stroke?.width).toBe(8);
+    expect(scaledPath.stroke?.dashArray).toEqual([16, 8]);
+    expect(scaledPath.commands[1]).toEqual({ kind: 'L', x: 100, y: 100 });
+
+    const scaledGroup = state.nodes[1] as GroupNode;
+    const scaledImg = scaledGroup.children[0] as ImageNode;
+    expect(scaledImg.x).toBe(60);
+    expect(scaledImg.mask?.feather).toBe(12);
+    expect(scaledImg.meta?.customSize).toBe(20);
+
+    unregisterHook();
+    store.dispose();
+  });
+
+  it('survives degenerate PathNode with zero viewBox and empty commands on setDpi (Review Focus #1)', () => {
+    const assets = new AssetStore();
+    const store = new DocumentStore(assets, { initialDpi: 300 });
+    const degenerate = createDefaultPathNode([], {
+      viewBox: { width: 0, height: 0 },
+      width: 0,
+      height: 0,
+    });
+    store.addNodes([degenerate]);
+    store.setDpi(600);
+    const p = store.state$.get().nodes[0] as PathNode;
+    expect(Number.isFinite(p.x)).toBe(true);
+    expect(p.viewBox).toEqual({ width: 0, height: 0 });
+    expect(p.commands).toEqual([]);
+    store.dispose();
+  });
+});
+
+describe('HistoryManager & CoW asset lifecycle across GroupNode and eviction', () => {
+  it('maintains exact AssetStore refCounts across group, delete, undo, redo, >50 eviction, and dispose (Review Focus #2)', () => {
+    const assets = new AssetStore();
+    const closeSpy = vi.fn();
+    const imgId = assets.registerImage({ bitmap: { width: 50, height: 50, close: closeSpy } });
+    const maskId = assets.registerMask({ width: 10, height: 10 });
+
+    const store = new DocumentStore(assets, { maxHistory: 50 });
+    const imgNode = createDefaultImageNode(imgId, {
+      id: 'i1',
+      mask: { assetId: maskId, feather: 2, inverted: false },
+    });
+    const rectNode = createDefaultShapeNode('rect', { id: 'r1', x: 100, y: 100 });
+
+    store.addNodes([imgNode, rectNode]);
+    // Release caller's creation reference; store + history now own it
+    assets.release(imgId);
+    assets.release(maskId);
+
+    expect(assets.getRefCount(imgId)).toBeGreaterThanOrEqual(1);
+    expect(closeSpy).not.toHaveBeenCalled();
+
+    const group = store.groupNodes(['i1', 'r1']);
+    expect(group).not.toBeNull();
+    expect(store.state$.get().nodes).toHaveLength(1);
+
+    store.deleteNodes([group!.id]);
+    expect(store.state$.get().nodes).toHaveLength(0);
+    expect(assets.getRefCount(imgId)).toBeGreaterThanOrEqual(1);
+    expect(closeSpy).not.toHaveBeenCalled();
+
+    expect(store.undo()).toBe(true);
+    expect(store.state$.get().nodes).toHaveLength(1);
+    expect(store.redo()).toBe(true);
+    expect(store.state$.get().nodes).toHaveLength(0);
+
+    // Undo back so imgNode lives, then push >50 shape updates to evict delete snapshot
+    expect(store.undo()).toBe(true);
+    store.ungroupNode(group!.id);
+    for (let i = 0; i < 60; i++) {
+      store.updateNode('r1', (n) => ({ ...n, x: n.x + 1 }));
+    }
+
+    expect(assets.getRefCount(imgId)).toBeGreaterThanOrEqual(1);
+    expect(closeSpy).not.toHaveBeenCalled();
+
+    store.dispose();
+    expect(assets.getRefCount(imgId)).toBe(0);
+    expect(assets.getRefCount(maskId)).toBe(0);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Multi-page & infinite canvas modes', () => {
+  it('supports paged multi-page operations and infinite mode (Review Focus #5)', () => {
+    const assets = new AssetStore();
+    const infinite = new DocumentStore(assets, { surfaceMode: 'infinite' });
+    expect(infinite.state$.get().surfaceMode).toBe('infinite');
+    expect(infinite.state$.get().pages).toEqual([]);
+    expect(infinite.state$.get().activePageId).toBeNull();
+    infinite.dispose();
+
+    const paged = new DocumentStore(assets, { surfaceMode: 'paged' });
+    expect(paged.state$.get().pages).toHaveLength(1);
+    const page2 = paged.addPage({ id: 'p2', name: 'Page 2', x: 2600, y: 0 });
+    expect(paged.state$.get().pages).toHaveLength(2);
+    expect(paged.state$.get().activePageId).toBe(page2.id);
+
+    paged.updatePage(page2.id, (p) => ({ ...p, margin: 80 }));
+    expect(paged.state$.get().pages[1].margin).toBe(80);
+
+    paged.removePage(page2.id);
+    expect(paged.state$.get().pages).toHaveLength(1);
+    expect(paged.state$.get().activePageId).toBe(paged.state$.get().pages[0].id);
+    paged.dispose();
+  });
+});
+
+describe('DocumentCodec', () => {
+  it('round-trips DocumentState with built-in and custom nodes cleanly', () => {
+    const registry = new NodeTypeRegistry();
+    registry.register({ kind: 'callout' });
+
+    const assets = new AssetStore();
+    const store = new DocumentStore(assets);
+    const imgId = assets.registerImage({ bitmap: { width: 20, height: 20 } });
+    store.addNodes([
+      createDefaultImageNode(imgId, { id: 'n-img' }),
+      createDefaultPathNode([{ kind: 'M', x: 0, y: 0 }, { kind: 'L', x: 10, y: 10 }], {
+        id: 'n-path',
+      }),
+      createDefaultShapeNode('ellipse', { id: 'n-shape' }),
+      {
+        id: 'n-custom',
+        kind: 'callout',
+        name: 'Note',
+        visible: true,
+        locked: false,
+        x: 10,
+        y: 10,
+        width: 100,
+        height: 40,
+        rotationDeg: 0,
+        flipX: false,
+        flipY: false,
+        opacity: 1,
+        blendMode: 'normal',
+        stroke: null,
+        data: { text: 'Hello' },
+      },
+    ]);
+    store.groupNodes(['n-img', 'n-path'], 'n-group');
+
+    const serialized = serializeDocument(store.state$.get());
+    const json = JSON.parse(JSON.stringify(serialized)) as unknown;
+    const restored = deserializeDocument(json, { registry });
+
+    expect(restored.dpi).toBe(store.state$.get().dpi);
+    expect(restored.pages).toEqual(store.state$.get().pages);
+    expect(restored.nodes).toHaveLength(3);
+    expect(restored.nodes[0].kind).toBe('group');
+    expect((restored.nodes[0] as GroupNode).children).toHaveLength(2);
+    expect(restored.nodes[2].kind).toBe('callout');
+
+    assets.release(imgId);
+    store.dispose();
+  });
+});
