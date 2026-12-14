@@ -951,12 +951,22 @@ export async function exportDocumentPdf(
           for (let i = 0; i < layout.lines.length; i++) {
             const line = layout.lines[i];
             if (!line) continue;
-            const safeLine = line.replace(/[^\x20-\x7e]/g, '?');
+            let safeLine = line;
             let encoded;
             try {
               encoded = font.encodeText(safeLine);
             } catch {
-              encoded = font.encodeText('?');
+              let sanitized = '';
+              for (const ch of line) {
+                try {
+                  font.encodeText(ch);
+                  sanitized += ch;
+                } catch {
+                  sanitized += '?';
+                }
+              }
+              safeLine = sanitized;
+              encoded = font.encodeText(safeLine);
             }
             const measuredW =
               font.widthOfTextAtSize(safeLine, fontSize) +

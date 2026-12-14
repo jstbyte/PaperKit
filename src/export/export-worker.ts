@@ -350,14 +350,7 @@ function drawNode2D(
     const t = node as TextNode;
     ctx.save();
     applyShadow2D(ctx, t.shadow, exportScale);
-    if (t.fill) {
-      ctx.globalAlpha *= t.fill.opacity ?? 1;
-      if (applyFillPaint2D(ctx, t.fill, t.width, t.height)) {
-        drawTextNode2D(ctx, t, ctx.fillStyle as string | CanvasGradient);
-      }
-    } else {
-      drawTextNode2D(ctx, t);
-    }
+    drawTextNode2D(ctx, t, undefined, true);
     ctx.restore();
     ctx.restore();
     return;

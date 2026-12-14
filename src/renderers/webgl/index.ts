@@ -94,14 +94,28 @@ interface GlOverlayTargets {
   readonly fboSrc: WebGLFramebuffer;
 }
 
-function hasOverlayBlendNode(nodes: readonly SceneNode[]): boolean {
+function hasOverlayBlendNode(
+  nodes: readonly SceneNode[],
+  registry: NodeTypeRegistry,
+): boolean {
   for (const node of nodes) {
     if (!node.visible || node.opacity <= 0) continue;
     if (node.kind === 'group' && 'children' in node) {
-      if (hasOverlayBlendNode((node as GroupNode).children)) return true;
+      if (hasOverlayBlendNode((node as GroupNode).children, registry)) return true;
       continue;
     }
     if (node.blendMode === 'overlay') return true;
+    if (
+      node.kind !== 'image' &&
+      node.kind !== 'path' &&
+      node.kind !== 'shape' &&
+      node.kind !== 'text'
+    ) {
+      const prims = registry.get(node.kind)?.render?.(node);
+      if (prims?.some((p) => p.kind === 'mesh' && p.blendMode === 'overlay')) {
+        return true;
+      }
+    }
   }
   return false;
 }
@@ -635,7 +649,7 @@ export class WebGLBackend implements RenderBackend {
     const [cr, cg, cb, ca] = resolveClearColorRgba(
       frame.clearColor !== undefined ? frame.clearColor : this.options.clearColor,
     );
-    const useOverlayPingPong = hasOverlayBlendNode(frame.visibleNodes);
+    const useOverlayPingPong = hasOverlayBlendNode(frame.visibleNodes, this.registry);
     const targets = useOverlayPingPong ? this.ensureOverlayTargets(pixelW, pixelH) : null;
     let currentFbo: WebGLFramebuffer | null = targets ? targets.fboA : null;
     let currentTex: WebGLTexture | null = targets ? targets.texA : null;

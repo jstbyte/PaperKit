@@ -20,7 +20,7 @@ import {
 } from '../../src/core/document/codec.ts';
 import { hitTestNodes } from '../../src/core/input/hit-test.ts';
 import { rasterizeNodeShadow } from '../../src/core/render/shadow.ts';
-import { layoutTextLines } from '../../src/core/render/text-layout.ts';
+import { layoutTextLines, measureTextLineWidth } from '../../src/core/render/text-layout.ts';
 import { cullVisibleNodes } from '../../src/core/render/viewport-host.ts';
 
 describe('DocumentStore DPI scaling & hooks', () => {
@@ -492,6 +492,25 @@ describe('DocumentCodec', () => {
     });
     const visible = cullVisibleNodes([autoText], { x: 0, y: 60, width: 200, height: 100 });
     expect(visible.map((n) => n.id)).toEqual(['auto-txt']);
+
+    // measureTextLineWidth must react dynamically if OffscreenCanvas is later stubbed
+    const origOffscreen = globalThis.OffscreenCanvas;
+    const nodeSample = createDefaultTextNode('Test', { fontSize: 20, letterSpacing: 0 });
+    expect(measureTextLineWidth('Test', nodeSample)).toBeGreaterThan(0);
+    class StubOffscreen {
+      getContext() {
+        return {
+          font: '',
+          measureText: () => ({ width: 777 }),
+        };
+      }
+    }
+    vi.stubGlobal('OffscreenCanvas', StubOffscreen);
+    try {
+      expect(measureTextLineWidth('Test', nodeSample)).toBe(777);
+    } finally {
+      vi.stubGlobal('OffscreenCanvas', origOffscreen);
+    }
 
     assets.clear();
   });

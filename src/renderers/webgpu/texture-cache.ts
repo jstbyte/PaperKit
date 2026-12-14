@@ -215,7 +215,8 @@ export class WebGPUTextureCache {
     if (this.inlineBitmaps.size >= MAX_INLINE_BITMAP_CACHE) {
       const oldest = this.inlineBitmaps.keys().next().value;
       if (oldest !== undefined) {
-        this.inlineBitmaps.get(oldest)?.texture.destroy();
+        const old = this.inlineBitmaps.get(oldest);
+        if (old) this.pendingDestroy.push(old.texture);
         this.inlineBitmaps.delete(oldest);
       }
     }

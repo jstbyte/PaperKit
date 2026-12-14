@@ -7,7 +7,9 @@ import {
   createDefaultImageNode,
   createDefaultPathNode,
   createDefaultShapeNode,
+  type CustomNode,
 } from '../../src/core/document/types.ts';
+import { tessellateFill } from '../../src/utils/tessellate.ts';
 import type { RenderBackend, RenderFrame } from '../../src/core/render/types.ts';
 import { createWebGLBackend } from '../../src/renderers/webgl/index.ts';
 
@@ -735,6 +737,69 @@ describe('WebGLBackend', () => {
     backend.dispose();
     expect(mock.gl.deleteFramebuffer).toHaveBeenCalledTimes(6);
     expect(mock.deletedTextures.length).toBeGreaterThanOrEqual(delTexBeforeDispose + 3);
+    assets.clear();
+  });
+
+  it('allocates overlay FBOs for CustomNode mesh primitives specifying blendMode overlay', async () => {
+    const mock = createMockWebGL2Context();
+    const assets = new AssetStore();
+    const registry = new NodeTypeRegistry();
+    registry.register({
+      kind: 'badge-ov',
+      render: (node) => [
+        {
+          kind: 'mesh',
+          mesh: tessellateFill(
+            [
+              [
+                { x: 0, y: 0 },
+                { x: node.width, y: 0 },
+                { x: node.width, y: node.height },
+                { x: 0, y: node.height },
+              ],
+            ],
+            'nonzero',
+          ),
+          fill: { kind: 'solid', color: '#ff0000' },
+          stroke: null,
+          blendMode: 'overlay',
+        },
+      ],
+    });
+    const customNode: CustomNode = {
+      id: 'c-ov',
+      kind: 'badge-ov',
+      name: 'Badge',
+      visible: true,
+      locked: false,
+      x: 0,
+      y: 0,
+      width: 40,
+      height: 40,
+      rotationDeg: 0,
+      flipX: false,
+      flipY: false,
+      opacity: 1,
+      blendMode: 'normal',
+      stroke: null,
+      data: {},
+    };
+    const backend = createWebGLBackend();
+    await backend.init(mock.canvas, assets, registry);
+    backend.renderFrame({
+      doc: createDefaultDocumentState({ nodes: [customNode] }),
+      visibleNodes: [customNode],
+      viewport: { zoom: 1, panX: 0, panY: 0, matrix: [1, 0, 0, 1, 0, 0], inverse: [1, 0, 0, 1, 0, 0] },
+      width: 100,
+      height: 100,
+      dpr: 1,
+      overlaysBefore: [],
+      overlaysAfter: [],
+      marqueeRect: null,
+      selectionOverlay: null,
+    });
+    expect(mock.gl.createFramebuffer).toHaveBeenCalledTimes(3);
+    backend.dispose();
     assets.clear();
   });
 });

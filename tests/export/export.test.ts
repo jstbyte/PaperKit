@@ -970,4 +970,105 @@ describe('exportDocumentPdf', () => {
 
     assets.clear();
   });
+
+  it('preserves WinAnsi characters in PDF TextNode and keeps TextNode stroke independent of empty/translucent fill', async () => {
+    const assets = new AssetStore();
+    const page = createDefaultPageSurface({ width: 300, height: 150, margin: 0, backgroundColor: '#ffffff' });
+    const winAnsiTxt = createDefaultTextNode('Café — ©', {
+      id: 'txt-winansi',
+      x: 10,
+      y: 20,
+      width: 240,
+      height: 50,
+      fontSize: 28,
+      fill: { kind: 'solid', color: '#000000' },
+    });
+    const pdfBytes = await exportDocumentPdf(
+      createDefaultDocumentState({ pages: [page], nodes: [winAnsiTxt] }),
+      assets,
+      { useWorker: false },
+    );
+    const loaded = await PDFDocument.load(pdfBytes);
+    const streamText = readPageContentText(loaded, 0);
+    // WinAnsi 'é' (0xe9), '—' (0x97), '©' (0xa9) must NOT be replaced with '?' (0x3f)
+    expect(streamText).not.toContain('3f');
+
+    const emptyFillStrokeTxt = createDefaultTextNode('Stroked', {
+      id: 'txt-stroke-only',
+      x: 10,
+      y: 20,
+      width: 200,
+      height: 60,
+      fontSize: 32,
+      fill: { kind: 'linear-gradient', x0: 0, y0: 0, x1: 1, y1: 0, stops: [] },
+      stroke: { color: '#111827', width: 2 },
+    });
+    const translucentFillStrokeTxt = createDefaultTextNode('SemiFill', {
+      id: 'txt-semi-fill',
+      x: 10,
+      y: 80,
+      width: 200,
+      height: 60,
+      fontSize: 32,
+      fill: { kind: 'solid', color: '#ff0000', opacity: 0.25 },
+      stroke: { color: '#111827', width: 2, opacity: 1 },
+    });
+
+    const origOffscreen = globalThis.OffscreenCanvas;
+    const strokeAlphas: number[] = [];
+    class MockOffscreenCanvas {
+      width: number;
+      height: number;
+      constructor(w: number, h: number) {
+        this.width = w;
+        this.height = h;
+      }
+      getContext() {
+        const ctxObj = {
+          scale: vi.fn(),
+          translate: vi.fn(),
+          save: vi.fn(),
+          restore: vi.fn(() => {
+            ctxObj.globalAlpha = 1;
+          }),
+          transform: vi.fn(),
+          fillRect: vi.fn(),
+          measureText: vi.fn((s: string) => ({ width: s.length * 14 })),
+          fillText: vi.fn(),
+          strokeText: vi.fn(() => {
+            strokeAlphas.push(ctxObj.globalAlpha);
+          }),
+          fillStyle: '',
+          strokeStyle: '',
+          lineWidth: 1,
+          font: '',
+          textAlign: 'left',
+          textBaseline: 'top',
+          globalAlpha: 1,
+          globalCompositeOperation: 'source-over',
+          shadowColor: 'transparent',
+          shadowBlur: 0,
+          shadowOffsetX: 0,
+          shadowOffsetY: 0,
+        };
+        return ctxObj;
+      }
+      convertToBlob = vi.fn(async () => new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' }));
+    }
+    globalThis.OffscreenCanvas = MockOffscreenCanvas as unknown as typeof OffscreenCanvas;
+    try {
+      await renderDocumentPageToRaster(
+        createDefaultDocumentState({
+          pages: [page],
+          nodes: [emptyFillStrokeTxt, translucentFillStrokeTxt],
+        }),
+        assets,
+        { format: 'image/png' },
+      );
+      expect(strokeAlphas).toEqual([1, 1]);
+    } finally {
+      globalThis.OffscreenCanvas = origOffscreen;
+      assets.clear();
+    }
+  });
 });

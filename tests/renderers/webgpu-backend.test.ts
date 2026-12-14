@@ -774,4 +774,47 @@ describe('WebGPUBackend', () => {
     expect(mock.destroyedTextures.length).toBeGreaterThanOrEqual(destroyedBeforeDispose + 3);
     assets.clear();
   });
+
+  it('defers inline bitmap cache eviction destroy until after queue.submit', async () => {
+    const mock = createMockGpuEnvironment();
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { gpu: mock.navigatorGpu },
+      configurable: true,
+    });
+    const assets = new AssetStore();
+    const registry = new NodeTypeRegistry();
+    const backend = createWebGPUBackend({ sampleCount: 1 });
+    await backend.init(mock.canvas, assets, registry);
+
+    let destroyedBeforeSubmit = 0;
+    mock.device.queue.submit.mockImplementation(() => {
+      destroyedBeforeSubmit = mock.destroyedTextures.length;
+    });
+
+    const overlays = Array.from({ length: 260 }, (_, i) => ({
+      kind: 'image' as const,
+      space: 'screen' as const,
+      rect: { x: i, y: 0, width: 2, height: 2 },
+      bitmap: { width: 1, height: 1, data: new Uint8Array([255, 0, 0, 255]) } as unknown as ImageBitmap,
+    }));
+
+    backend.renderFrame({
+      doc: createDefaultDocumentState(),
+      visibleNodes: [],
+      viewport: { zoom: 1, panX: 0, panY: 0, matrix: [1, 0, 0, 1, 0, 0], inverse: [1, 0, 0, 1, 0, 0] },
+      width: 300,
+      height: 100,
+      dpr: 1,
+      overlaysBefore: [],
+      overlaysAfter: overlays,
+      marqueeRect: null,
+      selectionOverlay: null,
+    });
+
+    expect(destroyedBeforeSubmit).toBe(0);
+    expect(mock.destroyedTextures.length).toBeGreaterThanOrEqual(4);
+
+    backend.dispose();
+    assets.clear();
+  });
 });

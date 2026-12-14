@@ -20,13 +20,18 @@ export interface RasterizedTextNode {
 const MAX_TEXT_NODE_CACHE = 256;
 const textNodeCache = new Map<string, RasterizedTextNode>();
 
-let measureCtx: OffscreenCanvasRenderingContext2D | null | undefined;
+let measureCtx: OffscreenCanvasRenderingContext2D | null = null;
+let measureCtxCtor: typeof OffscreenCanvas | undefined;
 function getMeasureContext(): OffscreenCanvasRenderingContext2D | null {
-  if (measureCtx !== undefined) return measureCtx;
   if (typeof OffscreenCanvas === 'undefined') {
     measureCtx = null;
+    measureCtxCtor = undefined;
     return null;
   }
+  if (measureCtxCtor === OffscreenCanvas && measureCtx) {
+    return measureCtx;
+  }
+  measureCtxCtor = OffscreenCanvas;
   try {
     const osc = new OffscreenCanvas(1, 1);
     const ctx = osc.getContext('2d');
@@ -218,6 +223,7 @@ export function drawTextNode2D(
   ctx: OffscreenCanvasRenderingContext2D,
   node: TextNode,
   paintOverride?: string | CanvasGradient,
+  clearShadowAfterFill: boolean = false,
 ): void {
   const layout = layoutTextLines(node);
   const font = buildTextCanvasFont(node);
@@ -255,6 +261,12 @@ export function drawTextNode2D(
       }
       if (hasStroke && node.stroke) {
         ctx.save();
+        if (clearShadowAfterFill && fillStyle) {
+          ctx.shadowColor = 'transparent';
+          ctx.shadowBlur = 0;
+          ctx.shadowOffsetX = 0;
+          ctx.shadowOffsetY = 0;
+        }
         ctx.globalAlpha *= node.stroke.opacity ?? 1;
         ctx.strokeStyle = node.stroke.color;
         ctx.lineWidth = node.stroke.width;
@@ -278,6 +290,12 @@ export function drawTextNode2D(
         }
         if (hasStroke && node.stroke) {
           ctx.save();
+          if (clearShadowAfterFill && fillStyle) {
+            ctx.shadowColor = 'transparent';
+            ctx.shadowBlur = 0;
+            ctx.shadowOffsetX = 0;
+            ctx.shadowOffsetY = 0;
+          }
           ctx.globalAlpha *= node.stroke.opacity ?? 1;
           ctx.strokeStyle = node.stroke.color;
           ctx.lineWidth = node.stroke.width;

@@ -1,6 +1,6 @@
 {
   "name": "paperkit",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "PaperKit — Standalone headless 2D layout, photo, vector, and document-printing engine (WebGPU-first with strippable WebGL2 fallback)",
   "type": "module",
   "sideEffects": false,
