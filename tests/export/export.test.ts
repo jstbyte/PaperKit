@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { PDFDocument, decodePDFRawStream } from 'pdf-lib';
+import { describe, expect, it, vi } from 'vitest';
+import { PDFDocument, PDFName, decodePDFRawStream } from 'pdf-lib';
 import { AssetStore } from '../../src/core/assets/asset-store.ts';
 import {
   createDefaultDocumentState,
@@ -9,8 +9,9 @@ import {
   createDefaultShapeNode,
   type GroupNode,
 } from '../../src/core/document/types.ts';
+import { computeHomography } from '../../src/utils/geo.ts';
 import { pxToPt } from '../../src/utils/units.ts';
-import { exportDocumentPdf } from '../../src/export/index.ts';
+import { exportDocumentPdf, exportDocumentRaster, renderDocumentPageToRaster } from '../../src/export/index.ts';
 
 function readPageContentText(pdfDoc: PDFDocument, pageIndex: number): string {
   const page = pdfDoc.getPage(pageIndex);
@@ -192,5 +193,345 @@ describe('exportDocumentPdf', () => {
     const p0 = loaded.getPage(0);
     expect(p0.getWidth()).toBeCloseTo(pxToPt(300, 300), 2);
     expect(p0.getHeight()).toBeCloseTo(pxToPt(150, 300), 2);
+  });
+
+  it('applies out-of-bounds crop padding, homography, and mask feather consistently in PDF and raster export', async () => {
+    const assets = new AssetStore();
+    // 4x4 left-half red, right-half blue image
+    const data = new Uint8Array(4 * 4 * 4);
+    for (let y = 0; y < 4; y++) {
+      for (let x = 0; x < 4; x++) {
+        const o = (y * 4 + x) * 4;
+        data[o] = x < 2 ? 255 : 0;
+        data[o + 1] = 0;
+        data[o + 2] = x < 2 ? 0 : 255;
+        data[o + 3] = 255;
+      }
+    }
+    const imgId = assets.registerImage({
+      bitmap: { width: 4, height: 4, data } as unknown as ImageBitmap,
+    });
+    const maskId = assets.registerMask({
+      width: 4,
+      height: 4,
+      data: new Uint8Array([
+        255, 255, 0, 0,
+        255, 255, 0, 0,
+        255, 255, 0, 0,
+        255, 255, 0, 0,
+      ]),
+    });
+
+    const invH = computeHomography(
+      [
+        { x: 0.2, y: 0.1 },
+        { x: 0.9, y: 0.2 },
+        { x: 0.85, y: 0.9 },
+        { x: 0.1, y: 0.85 },
+      ],
+      [
+        { x: 0, y: 0 },
+        { x: 1, y: 0 },
+        { x: 1, y: 1 },
+        { x: 0, y: 1 },
+      ],
+    );
+
+    const baseNode = createDefaultImageNode(imgId, {
+      id: 'img-base',
+      x: 0,
+      y: 0,
+      width: 40,
+      height: 40,
+    });
+    const parityNode = createDefaultImageNode(imgId, {
+      id: 'img-parity',
+      x: 0,
+      y: 0,
+      width: 40,
+      height: 40,
+      crop: { x: -0.5, y: 0, width: 1.5, height: 1 },
+      backgroundColor: '#00ff00',
+      homography: invH,
+      mask: { assetId: maskId, feather: 4, inverted: false },
+    });
+
+    const page = createDefaultPageSurface({ width: 40, height: 40, margin: 0, backgroundColor: null });
+    const pdfBase = await exportDocumentPdf(
+      createDefaultDocumentState({ pages: [page], nodes: [baseNode] }),
+      assets,
+    );
+    const pdfParity = await exportDocumentPdf(
+      createDefaultDocumentState({ pages: [page], nodes: [parityNode] }),
+      assets,
+    );
+    expect(Buffer.compare(Buffer.from(pdfBase), Buffer.from(pdfParity))).not.toBe(0);
+
+    // Verify renderDocumentPageToRaster outputs green backgroundColor padding on left out-of-bounds crop + feathered mask
+    const putImages: Uint8ClampedArray[] = [];
+    const origOffscreen = globalThis.OffscreenCanvas;
+    const origImageData = globalThis.ImageData;
+    class MockImageData {
+      readonly data: Uint8ClampedArray;
+      readonly width: number;
+      readonly height: number;
+      constructor(d: Uint8ClampedArray, w: number, h: number) {
+        this.data = d;
+        this.width = w;
+        this.height = h;
+      }
+    }
+    class MockOffscreenCanvas {
+      width: number;
+      height: number;
+      constructor(w: number, h: number) {
+        this.width = w;
+        this.height = h;
+      }
+      getContext() {
+        return {
+          scale: vi.fn(),
+          translate: vi.fn(),
+          save: vi.fn(),
+          restore: vi.fn(),
+          transform: vi.fn(),
+          fillRect: vi.fn(),
+          drawImage: vi.fn(),
+          putImageData: vi.fn((img: { data: Uint8ClampedArray }) => {
+            putImages.push(new Uint8ClampedArray(img.data));
+          }),
+          fillStyle: '',
+          globalAlpha: 1,
+          globalCompositeOperation: 'source-over',
+        };
+      }
+      convertToBlob = vi.fn(async () => new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' }));
+    }
+    globalThis.OffscreenCanvas = MockOffscreenCanvas as unknown as typeof OffscreenCanvas;
+    globalThis.ImageData = MockImageData as unknown as typeof ImageData;
+
+    try {
+      await renderDocumentPageToRaster(
+        createDefaultDocumentState({ pages: [page], nodes: [parityNode] }),
+        assets,
+        { format: 'image/png' },
+      );
+      expect(putImages.length).toBeGreaterThan(0);
+      const out = putImages[0];
+      // Top-left corner (0,0) is outside warped/cropped region -> backgroundColor (#00ff00)
+      expect(out[0]).toBe(0);
+      expect(out[1]).toBe(255);
+      expect(out[2]).toBe(0);
+      expect(out[3]).toBe(255);
+    } finally {
+      globalThis.OffscreenCanvas = origOffscreen;
+      globalThis.ImageData = origImageData;
+      assets.clear();
+    }
+  });
+
+  it('exportDocumentRaster dispatches to Web Worker when Worker and OffscreenCanvas exist and falls back cleanly otherwise', async () => {
+    const assets = new AssetStore();
+    const closeSpy = vi.fn();
+    const imgId = assets.registerImage({
+      bitmap: {
+        width: 2,
+        height: 2,
+        data: new Uint8Array(16).fill(255),
+        close: closeSpy,
+      } as unknown as ImageBitmap,
+    });
+    const maskId = assets.registerMask({
+      width: 2,
+      height: 2,
+      data: new Uint8Array([255, 255, 0, 0]),
+    });
+    const doc = createDefaultDocumentState({
+      pages: [createDefaultPageSurface({ width: 100, height: 100 })],
+      nodes: [
+        createDefaultImageNode(imgId, {
+          mask: { assetId: maskId, feather: 1, inverted: false },
+        }),
+      ],
+    });
+
+    const origWorker = globalThis.Worker;
+    const origOffscreen = globalThis.OffscreenCanvas;
+    let terminated = false;
+    let postedMessage: unknown = null;
+
+    class MockWorker {
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onerror: ((ev: ErrorEvent) => void) | null = null;
+      addEventListener(type: string, cb: (ev: MessageEvent) => void) {
+        if (type === 'message') this.onmessage = cb;
+      }
+      removeEventListener() {}
+      postMessage(msg: { id: number }) {
+        postedMessage = msg;
+        const payload = new Uint8Array([137, 80, 78, 71]).buffer;
+        queueMicrotask(() => {
+          this.onmessage?.({
+            data: { id: msg.id, ok: true, buffer: payload, mimeType: 'image/png' },
+          } as MessageEvent);
+        });
+      }
+      terminate() {
+        terminated = true;
+      }
+    }
+
+    globalThis.Worker = MockWorker as unknown as typeof Worker;
+    globalThis.OffscreenCanvas = class {} as unknown as typeof OffscreenCanvas;
+
+    try {
+      const blob = await exportDocumentRaster(doc, assets, {
+        workerFactory: () => new MockWorker() as unknown as Worker,
+      });
+      expect(blob.type).toBe('image/png');
+      expect(blob.size).toBe(4);
+      expect(terminated).toBe(true);
+      expect(postedMessage).not.toBeNull();
+      // Caller AssetStore bitmap must NOT be closed/detached by worker export
+      expect(closeSpy).not.toHaveBeenCalled();
+    } finally {
+      globalThis.Worker = origWorker;
+      globalThis.OffscreenCanvas = origOffscreen;
+      assets.clear();
+    }
+  });
+
+  it('renders plain RGBA-backed ImageAsset in renderDocumentPageToRaster without calling drawImage on non-CanvasImageSource', async () => {
+    const assets = new AssetStore();
+    const imgId = assets.registerImage({
+      bitmap: {
+        width: 2,
+        height: 2,
+        data: new Uint8Array([
+          255, 0, 0, 255, 255, 0, 0, 255,
+          255, 0, 0, 255, 255, 0, 0, 255,
+        ]),
+      } as unknown as ImageBitmap,
+    });
+    const imgNode = createDefaultImageNode(imgId, { x: 0, y: 0, width: 20, height: 20 });
+    const doc = createDefaultDocumentState({
+      pages: [createDefaultPageSurface({ width: 20, height: 20, margin: 0, backgroundColor: null })],
+      nodes: [imgNode],
+    });
+
+    const origOffscreen = globalThis.OffscreenCanvas;
+    const origImageData = globalThis.ImageData;
+    const drawImageSources: unknown[] = [];
+    const putImages: Uint8ClampedArray[] = [];
+
+    class MockImageData {
+      readonly data: Uint8ClampedArray;
+      readonly width: number;
+      readonly height: number;
+      constructor(d: Uint8ClampedArray, w: number, h: number) {
+        this.data = d;
+        this.width = w;
+        this.height = h;
+      }
+    }
+    class MockOffscreenCanvas {
+      width: number;
+      height: number;
+      constructor(w: number, h: number) {
+        this.width = w;
+        this.height = h;
+      }
+      getContext() {
+        return {
+          scale: vi.fn(),
+          translate: vi.fn(),
+          save: vi.fn(),
+          restore: vi.fn(),
+          transform: vi.fn(),
+          fillRect: vi.fn(),
+          drawImage: vi.fn((src: unknown) => {
+            drawImageSources.push(src);
+            if (typeof src === 'object' && src !== null && 'data' in src) {
+              throw new TypeError("Failed to execute 'drawImage': provided value is not of type CanvasImageSource");
+            }
+          }),
+          putImageData: vi.fn((img: { data: Uint8ClampedArray }) => {
+            putImages.push(new Uint8ClampedArray(img.data));
+          }),
+          fillStyle: '',
+          globalAlpha: 1,
+          globalCompositeOperation: 'source-over',
+        };
+      }
+      convertToBlob = vi.fn(async () => new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' }));
+    }
+
+    globalThis.OffscreenCanvas = MockOffscreenCanvas as unknown as typeof OffscreenCanvas;
+    globalThis.ImageData = MockImageData as unknown as typeof ImageData;
+
+    try {
+      const blob = await renderDocumentPageToRaster(doc, assets, { format: 'image/png' });
+      expect(blob.size).toBe(3);
+      expect(putImages.length).toBeGreaterThan(0);
+      expect(putImages[0][0]).toBe(255);
+      expect(putImages[0][1]).toBe(0);
+    } finally {
+      globalThis.OffscreenCanvas = origOffscreen;
+      globalThis.ImageData = origImageData;
+      assets.clear();
+    }
+  });
+
+  it('does not collide PDF image cache across differently-sized nodes sharing a feathered mask', async () => {
+    const assets = new AssetStore();
+    const imgId = assets.registerImage({
+      bitmap: {
+        width: 4,
+        height: 4,
+        data: new Uint8Array(4 * 4 * 4).fill(255),
+      } as unknown as ImageBitmap,
+    });
+    const maskId = assets.registerMask({
+      width: 4,
+      height: 4,
+      data: new Uint8Array([
+        255, 255, 0, 0,
+        255, 255, 0, 0,
+        255, 255, 0, 0,
+        255, 255, 0, 0,
+      ]),
+    });
+
+    const page = createDefaultPageSurface({ width: 300, height: 300 });
+    const small = createDefaultImageNode(imgId, {
+      id: 'small',
+      x: 0,
+      y: 0,
+      width: 10,
+      height: 10,
+      mask: { assetId: maskId, feather: 4, inverted: false },
+    });
+    const large = createDefaultImageNode(imgId, {
+      id: 'large',
+      x: 20,
+      y: 20,
+      width: 200,
+      height: 200,
+      mask: { assetId: maskId, feather: 4, inverted: false },
+    });
+
+    const pdfBoth = await exportDocumentPdf(
+      createDefaultDocumentState({ pages: [page], nodes: [small, large] }),
+      assets,
+    );
+    const loaded = await PDFDocument.load(pdfBoth);
+    // Two distinct XObject images should be embedded because feather radius in px differs relative to node size
+    const xObjects = loaded.getPage(0).node.Resources()?.lookup(PDFName.of('XObject'));
+    const dict = xObjects as unknown as { entries?: () => Iterable<[unknown, unknown]> };
+    const uniqueRefs = dict?.entries
+      ? new Set(Array.from(dict.entries()).map(([, ref]) => String(ref)))
+      : new Set<string>();
+    expect(uniqueRefs.size).toBe(2);
+    assets.clear();
   });
 });

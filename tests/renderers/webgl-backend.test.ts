@@ -17,6 +17,7 @@ function createMockWebGL2Context() {
   const deletedBuffers: unknown[] = [];
   const deletedPrograms: unknown[] = [];
   const drawElementsCalls: number[] = [];
+  const texImageCalls: Array<{ width: number; height: number; data: Uint8Array | null }> = [];
 
   const gl = {
     ARRAY_BUFFER: 0x8892,
@@ -81,7 +82,25 @@ function createMockWebGL2Context() {
     activeTexture: vi.fn(),
     bindTexture: vi.fn(),
     texParameteri: vi.fn(),
-    texImage2D: vi.fn(),
+    texImage2D: vi.fn(
+      (
+        _target: number,
+        _level: number,
+        _internalformat: number,
+        width: number,
+        height: number,
+        _border: number,
+        _format: number,
+        _type: number,
+        pixels?: Uint8Array | null,
+      ) => {
+        texImageCalls.push({
+          width: typeof width === 'number' ? width : 0,
+          height: typeof height === 'number' ? height : 0,
+          data: pixels instanceof Uint8Array ? new Uint8Array(pixels) : null,
+        });
+      },
+    ),
     pixelStorei: vi.fn(),
     deleteTexture: vi.fn((t: unknown) => deletedTextures.push(t)),
     viewport: vi.fn(),
@@ -124,6 +143,7 @@ function createMockWebGL2Context() {
     deletedPrograms,
     deletedTextures,
     drawElementsCalls,
+    texImageCalls,
     triggerLost,
   };
 }
@@ -301,6 +321,195 @@ describe('WebGLBackend', () => {
     await backend.init(mock.canvas, assets, registry);
     backend.renderFrame(frame);
     expect(mock.gl.createBuffer.mock.calls.length).toBeGreaterThan(callsBeforeReinit + 4);
+    backend.dispose();
+    assets.clear();
+  });
+
+  it('renders 8 selection handles, respects clearColor, draws text/image/evenodd overlays, feathers masks, and selects preview mipmaps', async () => {
+    const mock = createMockWebGL2Context();
+    const assets = new AssetStore();
+    const registry = new NodeTypeRegistry();
+    const fullData = new Uint8Array(1000 * 1000 * 4).fill(255);
+    const mipSmall = new Uint8Array(64 * 64 * 4).fill(180);
+    const imgId = assets.registerImage({
+      bitmap: { width: 1000, height: 1000, data: fullData } as unknown as ImageBitmap,
+      mipmaps: [{ width: 64, height: 64, data: mipSmall } as unknown as ImageBitmap],
+    });
+    const maskId = assets.registerMask({
+      width: 4,
+      height: 4,
+      data: new Uint8Array([
+        255, 255, 0, 0,
+        255, 255, 0, 0,
+        255, 255, 0, 0,
+        255, 255, 0, 0,
+      ]),
+    });
+
+    const imgNode = createDefaultImageNode(imgId, {
+      id: 'i-mip',
+      x: 10,
+      y: 10,
+      width: 40,
+      height: 40,
+      mask: { assetId: maskId, feather: 4, inverted: false },
+    });
+
+    const backend = createWebGLBackend({ clearColor: [0, 0, 0, 0] });
+    await backend.init(mock.canvas, assets, registry);
+
+    const frame: RenderFrame = {
+      doc: createDefaultDocumentState({ nodes: [imgNode], selectedIds: ['i-mip'] }),
+      visibleNodes: [imgNode],
+      viewport: {
+        zoom: 1,
+        panX: 0,
+        panY: 0,
+        matrix: [1, 0, 0, 1, 0, 0],
+        inverse: [1, 0, 0, 1, 0, 0],
+      },
+      width: 400,
+      height: 300,
+      dpr: 1,
+      overlaysBefore: [],
+      overlaysAfter: [
+        {
+          kind: 'path',
+          space: 'canvas',
+          commands: [
+            { kind: 'M', x: 0, y: 0 },
+            { kind: 'L', x: 100, y: 0 },
+            { kind: 'L', x: 100, y: 100 },
+            { kind: 'L', x: 0, y: 100 },
+            { kind: 'Z' },
+            { kind: 'M', x: 25, y: 25 },
+            { kind: 'L', x: 25, y: 75 },
+            { kind: 'L', x: 75, y: 75 },
+            { kind: 'L', x: 75, y: 25 },
+            { kind: 'Z' },
+          ],
+          closed: true,
+          fillRule: 'evenodd',
+          fill: '#10b981',
+        },
+        {
+          kind: 'image',
+          space: 'screen',
+          rect: { x: 10, y: 10, width: 20, height: 20 },
+          bitmap: { width: 2, height: 2, data: new Uint8Array(16).fill(200) } as unknown as ImageBitmap,
+          opacity: 0.9,
+        },
+        {
+          kind: 'text',
+          space: 'screen',
+          x: 50,
+          y: 20,
+          text: '100 mm',
+          color: '#ffffff',
+          backgroundColor: '#1e293b',
+        },
+      ],
+      marqueeRect: null,
+      selectionOverlay: {
+        bounds: { x: 10, y: 10, width: 40, height: 40 },
+        rotationDeg: 0,
+        nodeIds: ['i-mip'],
+        showHandles: true,
+      },
+    };
+
+    backend.renderFrame(frame);
+    expect(mock.gl.clearColor).toHaveBeenLastCalledWith(0, 0, 0, 0);
+    const drawsWithHandles = mock.drawElementsCalls.length;
+
+    // Mipmap (64x64) uploaded instead of 1000x1000
+    expect(mock.texImageCalls.some((c) => c.width === 64 && c.height === 64)).toBe(true);
+    expect(mock.texImageCalls.some((c) => c.width === 1000 && c.height === 1000)).toBe(false);
+
+    // Feathered mask uploaded with intermediate values
+    expect(
+      mock.texImageCalls.some(
+        (c) =>
+          c.width >= 4 &&
+          c.height >= 4 &&
+          c.data !== null &&
+          c.data.some((v, idx) => idx % 4 === 0 && v > 10 && v < 245),
+      ),
+    ).toBe(true);
+
+    // Hiding handles drops 16 drawElements calls, and frame.clearColor overrides backend clearColor
+    backend.renderFrame({
+      ...frame,
+      clearColor: '#00ff00',
+      selectionOverlay: {
+        ...frame.selectionOverlay!,
+        showHandles: false,
+      },
+    });
+    expect(mock.gl.clearColor).toHaveBeenLastCalledWith(0, 1, 0, 1);
+    const drawsWithoutHandles = mock.drawElementsCalls.length - drawsWithHandles;
+    expect(drawsWithHandles - drawsWithoutHandles).toBe(16);
+
+    // 50 dynamic frames allocate zero extra WebGL buffers/textures
+    const bufCountAfterWarmup = mock.gl.createBuffer.mock.calls.length;
+    const texCountAfterWarmup = mock.gl.createTexture.mock.calls.length;
+    for (let i = 0; i < 50; i++) {
+      backend.renderFrame({
+        ...frame,
+        overlaysAfter: [
+          {
+            kind: 'text',
+            space: 'screen',
+            x: 50 + i,
+            y: 20,
+            text: '100 mm',
+            color: '#ffffff',
+            backgroundColor: '#1e293b',
+          },
+        ],
+      });
+    }
+    expect(mock.gl.createBuffer.mock.calls.length).toBe(bufCountAfterWarmup);
+    expect(mock.gl.createTexture.mock.calls.length).toBe(texCountAfterWarmup);
+
+    backend.dispose();
+    assets.clear();
+  });
+
+  it('caches multiple mipmap resolutions per shared CoW assetId without per-frame texture thrashing', async () => {
+    const mock = createMockWebGL2Context();
+    const assets = new AssetStore();
+    const registry = new NodeTypeRegistry();
+    const imgId = assets.registerImage({
+      bitmap: { width: 1000, height: 1000, data: new Uint8Array(1000 * 1000 * 4).fill(255) } as unknown as ImageBitmap,
+      mipmaps: [{ width: 64, height: 64, data: new Uint8Array(64 * 64 * 4).fill(128) } as unknown as ImageBitmap],
+    });
+    const smallNode = createDefaultImageNode(imgId, { id: 'small', width: 40, height: 40 });
+    const largeNode = createDefaultImageNode(imgId, { id: 'large', x: 60, width: 800, height: 800 });
+
+    const backend = createWebGLBackend();
+    await backend.init(mock.canvas, assets, registry);
+    const frame: RenderFrame = {
+      doc: createDefaultDocumentState({ nodes: [smallNode, largeNode] }),
+      visibleNodes: [smallNode, largeNode],
+      viewport: { zoom: 1, panX: 0, panY: 0, matrix: [1, 0, 0, 1, 0, 0], inverse: [1, 0, 0, 1, 0, 0] },
+      width: 1000,
+      height: 1000,
+      dpr: 1,
+      overlaysBefore: [],
+      overlaysAfter: [],
+      marqueeRect: null,
+      selectionOverlay: null,
+    };
+
+    backend.renderFrame(frame);
+    expect(mock.deletedTextures.length).toBe(0);
+
+    const uploadsAfterFrame1 = mock.texImageCalls.length;
+    backend.renderFrame(frame);
+    expect(mock.texImageCalls.length).toBe(uploadsAfterFrame1);
+    expect(mock.deletedTextures.length).toBe(0);
+
     backend.dispose();
     assets.clear();
   });

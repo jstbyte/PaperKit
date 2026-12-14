@@ -8,9 +8,11 @@ import {
 import { getCachedNodeMesh, type TessellatedMesh } from '../../utils/tessellate.ts';
 import type { AssetId } from '../assets/types.ts';
 import {
+  isInteractiveNode,
   shapeNodeToPathCommands,
   type BlendMode,
   type CropRect,
+  type DocumentState,
   type FilterEffect,
   type GroupNode,
   type ImageNode,
@@ -51,6 +53,20 @@ export type RenderPrimitive =
       readonly homography?: HomographyMatrix | null;
     };
 
+/** Per-node transform capability flags resolved from node state, handler, and policies. */
+export interface NodeTransformCapabilities {
+  readonly canDrag: boolean;
+  readonly canResize: boolean;
+  readonly canRotate: boolean;
+  readonly canPinch: boolean;
+}
+
+/** Policy callback restricting or overriding per-node transform capabilities. */
+export type NodeTransformCapabilityPolicy = (
+  node: SceneNode,
+  doc?: DocumentState,
+) => Partial<NodeTransformCapabilities> | null | undefined;
+
 /** Extension contract for built-in and custom `SceneNode` types. */
 export interface NodeTypeHandler<T extends SceneNode = SceneNode> {
   readonly kind: string;
@@ -59,6 +75,27 @@ export interface NodeTypeHandler<T extends SceneNode = SceneNode> {
   hitTest?: (node: T, localPt: Point2D, tolerancePx: number) => boolean;
   render?: (node: T) => readonly RenderPrimitive[];
   computeLocalPath?: (node: T) => readonly PathCommand[] | null;
+  getCapabilities?: (node: T) => Partial<NodeTransformCapabilities>;
+}
+
+/** Resolve effective transform capabilities for `node` across interactivity, handler, and policy. */
+export function resolveNodeCapabilities(
+  node: SceneNode,
+  registry?: NodeTypeRegistry,
+  policy?: NodeTransformCapabilityPolicy,
+  doc?: DocumentState,
+): NodeTransformCapabilities {
+  if (!isInteractiveNode(node)) {
+    return { canDrag: false, canResize: false, canRotate: false, canPinch: false };
+  }
+  const handlerCaps = registry?.get(node.kind)?.getCapabilities?.(node);
+  const policyCaps = policy?.(node, doc);
+  return {
+    canDrag: (handlerCaps?.canDrag ?? true) && (policyCaps?.canDrag ?? true),
+    canResize: (handlerCaps?.canResize ?? true) && (policyCaps?.canResize ?? true),
+    canRotate: (handlerCaps?.canRotate ?? true) && (policyCaps?.canRotate ?? true),
+    canPinch: (handlerCaps?.canPinch ?? true) && (policyCaps?.canPinch ?? true),
+  };
 }
 
 function scaleStroke(stroke: StrokeStyle | null, scale: number): StrokeStyle | null {

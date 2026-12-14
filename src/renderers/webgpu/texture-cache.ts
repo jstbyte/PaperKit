@@ -1,27 +1,47 @@
-import type { AssetId, AssetStore } from '../../core/assets/asset-store.ts';
-import type { FilterEffect } from '../../core/document/types.ts';
+import { selectPreviewBitmap, type AssetId, type AssetStore } from '../../core/assets/asset-store.ts';
+import type { BitmapLike } from '../../core/assets/types.ts';
+import type { FilterEffect, MaskConfig } from '../../core/document/types.ts';
 import { buildFilterLut } from '../../core/render/lut.ts';
+import { featherMaskRgba } from '../../core/render/mask-feather.ts';
 
 const TEX_COPY_DST = typeof GPUTextureUsage !== 'undefined' ? GPUTextureUsage.COPY_DST : 0x02;
 const TEX_BINDING = typeof GPUTextureUsage !== 'undefined' ? GPUTextureUsage.TEXTURE_BINDING : 0x04;
 const TEX_RENDER_ATTACHMENT =
   typeof GPUTextureUsage !== 'undefined' ? GPUTextureUsage.RENDER_ATTACHMENT : 0x10;
 
-interface CachedTexture {
+interface CachedImageTexture {
+  readonly assetId: AssetId;
+  readonly texture: GPUTexture;
+  readonly revision: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+interface CachedMaskTexture {
   readonly texture: GPUTexture;
   readonly revision: number;
 }
 
+interface CachedInlineBitmap {
+  readonly texture: GPUTexture;
+  readonly bindGroup?: GPUBindGroup;
+}
+
+const MAX_INLINE_BITMAP_CACHE = 256;
+
 /**
- * Manages GPU textures for `ImageAsset`s, `MaskAsset`s, `256x1` filter LUTs,
- * and shared default textures, disposing stale GPU resources cleanly.
+ * Manages GPU textures for `ImageAsset`s (including preview mipmaps),
+ * `MaskAsset`s (including feathered masks), `256x1` filter LUTs,
+ * inline overlay bitmaps, and shared default textures.
  */
 export class WebGPUTextureCache {
   private readonly device: GPUDevice;
-  private readonly images = new Map<AssetId, CachedTexture>();
-  private readonly masks = new Map<AssetId, CachedTexture>();
+  private readonly images = new Map<string, CachedImageTexture>();
+  private readonly masks = new Map<AssetId, CachedMaskTexture>();
+  private readonly featheredMasks = new Map<string, CachedMaskTexture>();
   private readonly luts = new WeakMap<readonly FilterEffect[], GPUTexture>();
   private readonly filterIds = new WeakMap<readonly FilterEffect[], number>();
+  private readonly inlineBitmaps = new Map<BitmapLike, CachedInlineBitmap>();
   private nextFilterSeq = 1;
   private readonly trackedLuts: GPUTexture[] = [];
   private readonly bindGroups = new Map<string, GPUBindGroup>();
@@ -50,29 +70,16 @@ export class WebGPUTextureCache {
     return tex;
   }
 
-  /** Retrieve or upload a `GPUTexture` for an `ImageAsset`. */
-  getImageTexture(assets: AssetStore, assetId: AssetId): GPUTexture | null {
-    const asset = assets.getImage(assetId);
-    if (!asset) return null;
-
-    const cached = this.images.get(assetId);
-    if (cached && cached.revision === asset.revision) {
-      return cached.texture;
-    }
-    if (cached) {
-      cached.texture.destroy();
-      this.invalidateBindGroupsForAsset(assetId);
-    }
-
-    const w = Math.max(1, asset.width);
-    const h = Math.max(1, asset.height);
+  private uploadBitmapToNewTexture(bitmap: BitmapLike): GPUTexture {
+    const w = Math.max(1, bitmap.width);
+    const h = Math.max(1, bitmap.height);
     const tex = this.device.createTexture({
       size: { width: w, height: h },
       format: 'rgba8unorm',
       usage: TEX_BINDING | TEX_COPY_DST | TEX_RENDER_ATTACHMENT,
     });
 
-    const bmp = asset.bitmap as unknown as {
+    const bmp = bitmap as unknown as {
       data?: Uint8Array | Uint8ClampedArray;
     };
     if (bmp.data && bmp.data.length >= w * h * 4) {
@@ -83,31 +90,131 @@ export class WebGPUTextureCache {
         { width: w, height: h },
       );
     } else if (
-      typeof ImageBitmap !== 'undefined' &&
-      asset.bitmap instanceof ImageBitmap
+      (typeof ImageBitmap !== 'undefined' && bitmap instanceof ImageBitmap) ||
+      (typeof OffscreenCanvas !== 'undefined' && bitmap instanceof OffscreenCanvas)
     ) {
       this.device.queue.copyExternalImageToTexture(
-        { source: asset.bitmap },
+        { source: bitmap as ImageBitmap | OffscreenCanvas },
         { texture: tex },
         { width: w, height: h },
       );
     }
 
-    this.images.set(assetId, { texture: tex, revision: asset.revision });
     return tex;
   }
 
-  /** Retrieve or upload an RGBA `GPUTexture` for a `MaskAsset` (or default 1x1 white). */
-  getMaskTexture(assets: AssetStore, maskId: AssetId | null): GPUTexture {
-    if (!maskId) return this.defaultMaskTex;
+  /** Retrieve or upload a `GPUTexture` for an `ImageAsset`, choosing a preview mipmap when appropriate. */
+  getImageTexture(
+    assets: AssetStore,
+    assetId: AssetId,
+    targetWidthPx?: number,
+    targetHeightPx?: number,
+  ): CachedImageTexture | null {
+    const asset = assets.getImage(assetId);
+    if (!asset) return null;
+
+    const chosenBitmap =
+      targetWidthPx !== undefined && targetHeightPx !== undefined
+        ? selectPreviewBitmap(asset, targetWidthPx, targetHeightPx)
+        : asset.bitmap;
+
+    const w = Math.max(1, chosenBitmap.width);
+    const h = Math.max(1, chosenBitmap.height);
+    const imgKey = `${assetId}:${w}x${h}`;
+
+    const cached = this.images.get(imgKey);
+    if (cached && cached.revision === asset.revision) {
+      return cached;
+    }
+
+    // Evict any stale-revision resolution entries for this assetId
+    for (const [k, prev] of Array.from(this.images.entries())) {
+      if (prev.assetId === assetId && prev.revision !== asset.revision) {
+        prev.texture.destroy();
+        this.images.delete(k);
+        this.invalidateBindGroupsForAsset(assetId);
+      }
+    }
+
+    const tex = this.uploadBitmapToNewTexture(chosenBitmap);
+    const entry: CachedImageTexture = {
+      assetId,
+      texture: tex,
+      revision: asset.revision,
+      width: w,
+      height: h,
+    };
+    this.images.set(imgKey, entry);
+    return entry;
+  }
+
+  /** Retrieve or upload a `GPUTexture` for an inline `BitmapLike` (used by overlays). */
+  getBitmapTexture(bitmap: BitmapLike): GPUTexture {
+    const cached = this.inlineBitmaps.get(bitmap);
+    if (cached) {
+      // Touch for LRU ordering
+      this.inlineBitmaps.delete(bitmap);
+      this.inlineBitmaps.set(bitmap, cached);
+      return cached.texture;
+    }
+    if (this.inlineBitmaps.size >= MAX_INLINE_BITMAP_CACHE) {
+      const oldest = this.inlineBitmaps.keys().next().value;
+      if (oldest !== undefined) {
+        this.inlineBitmaps.get(oldest)?.texture.destroy();
+        this.inlineBitmaps.delete(oldest);
+      }
+    }
+    const tex = this.uploadBitmapToNewTexture(bitmap);
+    this.inlineBitmaps.set(bitmap, { texture: tex });
+    return tex;
+  }
+
+  /** Retrieve or upload an RGBA `GPUTexture` for a `MaskConfig` (supporting feathering or default 1x1 white). */
+  getMaskTexture(
+    assets: AssetStore,
+    mask: MaskConfig | null,
+    nodeWidthPx: number = 0,
+    nodeHeightPx: number = 0,
+  ): { readonly texture: GPUTexture; readonly key: string } {
+    const maskId = mask?.assetId ?? null;
+    if (!maskId) return { texture: this.defaultMaskTex, key: 'none' };
     const asset = assets.getMask(maskId);
     if (!asset || asset.width <= 0 || asset.height <= 0 || asset.data.length === 0) {
-      return this.defaultMaskTex;
+      return { texture: this.defaultMaskTex, key: 'none' };
+    }
+
+    const feather = mask?.feather ?? 0;
+    if (feather > 0 && nodeWidthPx > 0 && nodeHeightPx > 0) {
+      const fKey = `${maskId}:${asset.revision}:f${Math.round(feather * 100)}:${Math.round(nodeWidthPx)}x${Math.round(nodeHeightPx)}`;
+      const cached = this.featheredMasks.get(fKey);
+      if (cached && cached.revision === asset.revision) {
+        return { texture: cached.texture, key: fKey };
+      }
+      if (cached) {
+        cached.texture.destroy();
+        this.featheredMasks.delete(fKey);
+      }
+      const { width, height, rgba } = featherMaskRgba(
+        asset,
+        feather,
+        nodeWidthPx,
+        nodeHeightPx,
+      );
+      const tex = this.createRgbaTexture(width, height, rgba);
+      if (this.featheredMasks.size >= 128) {
+        const oldest = this.featheredMasks.keys().next().value;
+        if (oldest !== undefined) {
+          this.featheredMasks.get(oldest)?.texture.destroy();
+          this.featheredMasks.delete(oldest);
+        }
+      }
+      this.featheredMasks.set(fKey, { texture: tex, revision: asset.revision });
+      return { texture: tex, key: fKey };
     }
 
     const cached = this.masks.get(maskId);
     if (cached && cached.revision === asset.revision) {
-      return cached.texture;
+      return { texture: cached.texture, key: `${maskId}:${asset.revision}` };
     }
     if (cached) {
       cached.texture.destroy();
@@ -125,7 +232,7 @@ export class WebGPUTextureCache {
     }
     const tex = this.createRgbaTexture(asset.width, asset.height, rgba);
     this.masks.set(maskId, { texture: tex, revision: asset.revision });
-    return tex;
+    return { texture: tex, key: `${maskId}:${asset.revision}` };
   }
 
   /** Retrieve or upload a `256x1` RGBA8 LUT texture for `filters`. */
@@ -156,16 +263,18 @@ export class WebGPUTextureCache {
     sampler: GPUSampler,
     assets: AssetStore,
     imageId: AssetId,
-    maskId: AssetId | null,
+    mask: MaskConfig | null,
     filters: readonly FilterEffect[],
+    targetWidthPx?: number,
+    targetHeightPx?: number,
+    nodeWidthPx: number = 0,
+    nodeHeightPx: number = 0,
   ): GPUBindGroup | null {
-    const imgTex = this.getImageTexture(assets, imageId);
-    if (!imgTex) return null;
-    const maskTex = this.getMaskTexture(assets, maskId);
-    const imgRev = this.images.get(imageId)?.revision ?? 0;
-    const maskRev = maskId ? (this.masks.get(maskId)?.revision ?? 0) : 0;
+    const imgEntry = this.getImageTexture(assets, imageId, targetWidthPx, targetHeightPx);
+    if (!imgEntry) return null;
+    const maskEntry = this.getMaskTexture(assets, mask, nodeWidthPx, nodeHeightPx);
     const filterKey = this.getFilterKey(filters);
-    const key = `${imageId}:${imgRev}:${maskId ?? 'none'}:${maskRev}:${filterKey}`;
+    const key = `${imageId}:${imgEntry.revision}:${imgEntry.width}x${imgEntry.height}:${maskEntry.key}:${filterKey}`;
 
     const cached = this.bindGroups.get(key);
     if (cached) return cached;
@@ -175,9 +284,9 @@ export class WebGPUTextureCache {
       layout,
       entries: [
         { binding: 0, resource: sampler },
-        { binding: 1, resource: imgTex.createView() },
+        { binding: 1, resource: imgEntry.texture.createView() },
         { binding: 2, resource: lutTex.createView() },
-        { binding: 3, resource: maskTex.createView() },
+        { binding: 3, resource: maskEntry.texture.createView() },
       ],
     });
     if (this.bindGroups.size > 512) {
@@ -188,24 +297,57 @@ export class WebGPUTextureCache {
     return bg;
   }
 
+  /** Get or create a `GPUBindGroup` for an inline `BitmapLike` overlay. */
+  getBitmapBindGroup(
+    layout: GPUBindGroupLayout,
+    sampler: GPUSampler,
+    bitmap: BitmapLike,
+  ): GPUBindGroup {
+    const existing = this.inlineBitmaps.get(bitmap);
+    if (existing?.bindGroup) {
+      this.inlineBitmaps.delete(bitmap);
+      this.inlineBitmaps.set(bitmap, existing);
+      return existing.bindGroup;
+    }
+    const tex = this.getBitmapTexture(bitmap);
+    const bg = this.device.createBindGroup({
+      layout,
+      entries: [
+        { binding: 0, resource: sampler },
+        { binding: 1, resource: tex.createView() },
+        { binding: 2, resource: this.identityLutTex.createView() },
+        { binding: 3, resource: this.defaultMaskTex.createView() },
+      ],
+    });
+    this.inlineBitmaps.set(bitmap, { texture: tex, bindGroup: bg });
+    return bg;
+  }
+
   /** Invalidate cached image/mask textures matching `assetId`. */
   invalidateAsset(assetId: AssetId): void {
-    const img = this.images.get(assetId);
-    if (img) {
-      img.texture.destroy();
-      this.images.delete(assetId);
+    for (const [k, img] of Array.from(this.images.entries())) {
+      if (img.assetId === assetId) {
+        img.texture.destroy();
+        this.images.delete(k);
+      }
     }
     const mask = this.masks.get(assetId);
     if (mask) {
       mask.texture.destroy();
       this.masks.delete(assetId);
     }
+    for (const [k, entry] of Array.from(this.featheredMasks.entries())) {
+      if (k.startsWith(`${assetId}:`)) {
+        entry.texture.destroy();
+        this.featheredMasks.delete(k);
+      }
+    }
     this.invalidateBindGroupsForAsset(assetId);
   }
 
   private invalidateBindGroupsForAsset(assetId: AssetId): void {
     for (const key of Array.from(this.bindGroups.keys())) {
-      if (key.includes(assetId)) {
+      if (key.split(':').includes(assetId)) {
         this.bindGroups.delete(key);
       }
     }
@@ -215,10 +357,14 @@ export class WebGPUTextureCache {
   dispose(): void {
     for (const entry of this.images.values()) entry.texture.destroy();
     for (const entry of this.masks.values()) entry.texture.destroy();
+    for (const entry of this.featheredMasks.values()) entry.texture.destroy();
     for (const tex of this.trackedLuts) tex.destroy();
+    for (const entry of this.inlineBitmaps.values()) entry.texture.destroy();
     this.images.clear();
     this.masks.clear();
+    this.featheredMasks.clear();
     this.trackedLuts.length = 0;
+    this.inlineBitmaps.clear();
     this.bindGroups.clear();
     this.defaultMaskTex.destroy();
     this.identityLutTex.destroy();

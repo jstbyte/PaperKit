@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { Observable, batch } from '../../src/core/observable.ts';
-import { AssetStore } from '../../src/core/assets/asset-store.ts';
+import { AssetStore, selectPreviewBitmap } from '../../src/core/assets/asset-store.ts';
+import { featherMaskAlpha, featherMaskRgba } from '../../src/core/render/mask-feather.ts';
 import {
   createDefaultImageNode,
   createDefaultPathNode,
@@ -174,5 +175,65 @@ describe('SceneNode helpers & NodeTypeRegistry', () => {
     const scaled = registry.scaleNodeForDpi(badge, 2) as BadgeNode;
     expect(scaled.data.radiusPx).toBe(20);
     expect(registry.get('badge')?.render?.(badge)).toHaveLength(1);
+  });
+
+  it('selects smallest sufficient mipmap for preview and feathers masks smoothly', () => {
+    const store = new AssetStore();
+    const imgId = store.registerImage({
+      bitmap: { width: 1000, height: 1000 },
+      mipmaps: [
+        { width: 500, height: 500 },
+        { width: 128, height: 128 },
+        { width: 64, height: 64 },
+      ],
+    });
+    const asset = store.getImage(imgId)!;
+    expect(selectPreviewBitmap(asset, 40, 40)).toMatchObject({ width: 64, height: 64 });
+    expect(selectPreviewBitmap(asset, 100, 100)).toMatchObject({ width: 128, height: 128 });
+    expect(selectPreviewBitmap(asset, 700, 700)).toMatchObject({ width: 1000, height: 1000 });
+
+    const maskId = store.registerMask({
+      width: 8,
+      height: 8,
+      data: new Uint8Array([
+        255, 255, 255, 255, 0, 0, 0, 0,
+        255, 255, 255, 255, 0, 0, 0, 0,
+        255, 255, 255, 255, 0, 0, 0, 0,
+        255, 255, 255, 255, 0, 0, 0, 0,
+        255, 255, 255, 255, 0, 0, 0, 0,
+        255, 255, 255, 255, 0, 0, 0, 0,
+        255, 255, 255, 255, 0, 0, 0, 0,
+        255, 255, 255, 255, 0, 0, 0, 0,
+      ]),
+    });
+    const mask = store.getMask(maskId)!;
+    const sharp = featherMaskAlpha(mask, 0, 8, 8);
+    expect(sharp.alpha[3]).toBe(1);
+    expect(sharp.alpha[4]).toBe(0);
+
+    const feathered = featherMaskAlpha(mask, 2, 8, 8);
+    expect(feathered.alpha[3]).toBeLessThan(1);
+    expect(feathered.alpha[3]).toBeGreaterThan(0.5);
+    expect(feathered.alpha[4]).toBeGreaterThan(0);
+    expect(feathered.alpha[4]).toBeLessThan(0.5);
+
+    const rgba = featherMaskRgba(mask, 2, 8, 8);
+    expect(rgba.rgba).toHaveLength(rgba.width * rgba.height * 4);
+    expect(rgba.rgba[4 * 4]).toBeGreaterThan(0);
+    expect(rgba.rgba[4 * 4]).toBeLessThan(128);
+
+    // Bounded performance and NaN-free output on large mask with large feather
+    const big = store.registerMask({
+      width: 512,
+      height: 512,
+      data: new Uint8Array(512 * 512).map((_, idx) => ((idx % 512) < 256 ? 255 : 0)),
+    });
+    const t0 = performance.now();
+    const bigFeathered = featherMaskAlpha(store.getMask(big)!, 40, 100, 100);
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(150);
+    expect(bigFeathered.alpha.every((v) => Number.isFinite(v) && v >= 0 && v <= 1)).toBe(true);
+
+    store.clear();
   });
 });

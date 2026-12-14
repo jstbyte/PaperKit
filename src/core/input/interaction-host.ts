@@ -1,5 +1,11 @@
 import type { Point2D, Rect2D } from '../../utils/geo.ts';
-import type { DocumentState } from '../document/types.ts';
+import {
+  resolveNodeCapabilities,
+  type NodeTransformCapabilities,
+  type NodeTransformCapabilityPolicy,
+  type NodeTypeRegistry,
+} from '../document/node-registry.ts';
+import type { DocumentState, SceneNode } from '../document/types.ts';
 import { Observable } from '../observable.ts';
 import type { OverlayPrimitive } from '../render/types.ts';
 import type { CornerKind } from './hit-test.ts';
@@ -55,10 +61,25 @@ export type SnapProvider = (
   excludeIds: ReadonlySet<string>,
 ) => SnapResult;
 
+/** Metadata passed to `DropTarget.onDragMove` during canvas node drags. */
+export interface DragMoveInfo {
+  readonly nodeIds: readonly string[];
+  readonly canvasPt: Point2D;
+}
+
+/** Drop payload emitted by `gesturesPlugin` when dragging canvas nodes onto a `DropTarget`. */
+export interface NodeDropPayload {
+  readonly kind: 'nodes';
+  readonly nodeIds: readonly string[];
+  readonly bounds: Rect2D;
+}
+
 /** Plugin-registered drop target for dragged external or canvas payloads. */
 export interface DropTarget {
   readonly id: string;
-  onDragMove?(bounds: Rect2D): void;
+  readonly priority?: number;
+  hitTest?(canvasPt: Point2D, bounds?: Rect2D): boolean;
+  onDragMove?(bounds: Rect2D, info?: DragMoveInfo): void;
   onDragLeave?(): void;
   handleDrop(payload: unknown, canvasPt: Point2D): boolean;
 }
@@ -86,6 +107,8 @@ export class InteractionHost {
   private readonly modes = new Map<string, InteractionMode>();
   private readonly snapProviders = new Set<SnapProvider>();
   private readonly dropTargets = new Map<string, DropTarget>();
+  private readonly transformPolicies = new Set<NodeTransformCapabilityPolicy>();
+  private activeHoveredDropTargetId: string | null = null;
 
   /** Register a modal `InteractionMode` and return an unregister callback. */
   registerMode(mode: InteractionMode): () => void {
@@ -153,24 +176,102 @@ export class InteractionHost {
     return { dx: bestDx, dy: bestDy, guides };
   }
 
+  /** Register a per-node transform capability policy and return an unregister callback. */
+  registerTransformPolicy(policy: NodeTransformCapabilityPolicy): () => void {
+    this.transformPolicies.add(policy);
+    return () => {
+      this.transformPolicies.delete(policy);
+    };
+  }
+
+  /** Resolve effective transform capabilities for `node` across handler and registered policies. */
+  getNodeCapabilities(
+    node: SceneNode,
+    registry?: NodeTypeRegistry,
+    doc?: DocumentState,
+  ): NodeTransformCapabilities {
+    const combinedPolicy: NodeTransformCapabilityPolicy | undefined =
+      this.transformPolicies.size > 0
+        ? (target, state) => {
+            let canDrag = true;
+            let canResize = true;
+            let canRotate = true;
+            let canPinch = true;
+            for (const policy of this.transformPolicies) {
+              const res = policy(target, state);
+              if (!res) continue;
+              if (res.canDrag === false) canDrag = false;
+              if (res.canResize === false) canResize = false;
+              if (res.canRotate === false) canRotate = false;
+              if (res.canPinch === false) canPinch = false;
+            }
+            return { canDrag, canResize, canRotate, canPinch };
+          }
+        : undefined;
+    return resolveNodeCapabilities(node, registry, combinedPolicy, doc);
+  }
+
+  private orderedDropTargets(): readonly DropTarget[] {
+    const list = Array.from(this.dropTargets.values());
+    // Sort highest priority first; later-registered wins ties
+    return list
+      .map((target, idx) => ({ target, idx }))
+      .sort((a, b) => {
+        const dp = (b.target.priority ?? 0) - (a.target.priority ?? 0);
+        return dp !== 0 ? dp : b.idx - a.idx;
+      })
+      .map((entry) => entry.target);
+  }
+
   /** Register a `DropTarget` and return an unregister callback. */
   registerDropTarget(target: DropTarget): () => void {
     this.dropTargets.set(target.id, target);
     return () => {
+      if (this.activeHoveredDropTargetId === target.id) {
+        this.activeHoveredDropTargetId = null;
+      }
       this.dropTargets.delete(target.id);
     };
   }
 
-  /** Notify drop targets of a moving drag bounds rectangle. */
-  dragNodeMove(bounds: Rect2D): void {
-    for (const target of this.dropTargets.values()) {
-      target.onDragMove?.(bounds);
+  /** Notify drop targets of a moving drag bounds rectangle and optional node/pointer metadata. */
+  dragNodeMove(bounds: Rect2D, info?: DragMoveInfo): void {
+    const pt = info?.canvasPt ?? {
+      x: bounds.x + bounds.width / 2,
+      y: bounds.y + bounds.height / 2,
+    };
+    const ordered = this.orderedDropTargets();
+    let topMatchedId: string | null = null;
+
+    for (const target of ordered) {
+      if (target.hitTest) {
+        const matched = topMatchedId === null && target.hitTest(pt, bounds);
+        if (matched) {
+          topMatchedId = target.id;
+          target.onDragMove?.(bounds, info);
+        } else if (this.activeHoveredDropTargetId === target.id) {
+          target.onDragLeave?.();
+        }
+      } else {
+        target.onDragMove?.(bounds, info);
+      }
     }
+    this.activeHoveredDropTargetId = topMatchedId;
   }
 
-  /** Dispatch a drop payload at `canvasPt`; returns `true` if handled. */
+  /** Dispatch a drop payload at `canvasPt` in priority order; returns `true` if handled. */
   dropNodeAt(payload: unknown, canvasPt: Point2D): boolean {
-    for (const target of this.dropTargets.values()) {
+    const bounds =
+      typeof payload === 'object' &&
+      payload !== null &&
+      'bounds' in payload &&
+      typeof (payload as { bounds?: unknown }).bounds === 'object'
+        ? ((payload as { bounds?: Rect2D }).bounds ?? undefined)
+        : undefined;
+    for (const target of this.orderedDropTargets()) {
+      if (target.hitTest && !target.hitTest(canvasPt, bounds)) {
+        continue;
+      }
       if (target.handleDrop(payload, canvasPt)) {
         return true;
       }
@@ -180,6 +281,7 @@ export class InteractionHost {
 
   /** Clear any active drag-hover state across drop targets. */
   clearDragHover(): void {
+    this.activeHoveredDropTargetId = null;
     for (const target of this.dropTargets.values()) {
       target.onDragLeave?.();
     }

@@ -9,7 +9,11 @@ import {
   invertMat2D,
   transformPoint,
 } from '../../utils/matrix.ts';
-import { NodeTypeRegistry } from '../document/node-registry.ts';
+import {
+  NodeTypeRegistry,
+  resolveNodeCapabilities,
+  type NodeTransformCapabilityPolicy,
+} from '../document/node-registry.ts';
 import {
   computeNodesBounds,
   isInteractiveNode,
@@ -42,7 +46,9 @@ export interface HitTestOptions {
   readonly handleRadiusPx?: number;
   readonly rotateOuterPx?: number;
   readonly tolerancePx?: number;
+  readonly allowResize?: boolean;
   readonly allowRotate?: boolean;
+  readonly capabilityPolicy?: NodeTransformCapabilityPolicy;
 }
 
 const aabbCache = new WeakMap<SceneNode, Rect2D>();
@@ -80,25 +86,28 @@ function hitTestBoxHandles(
   height: number,
   handleRadius: number,
   rotateOuter: number,
+  allowResize: boolean,
   allowRotate: boolean,
 ):
   | { readonly kind: 'handle'; readonly handle: HandleKind }
   | { readonly kind: 'rotate'; readonly corner: CornerKind }
   | null {
-  const handles: readonly { kind: HandleKind; x: number; y: number }[] = [
-    { kind: 'nw', x: 0, y: 0 },
-    { kind: 'n', x: width / 2, y: 0 },
-    { kind: 'ne', x: width, y: 0 },
-    { kind: 'e', x: width, y: height / 2 },
-    { kind: 'se', x: width, y: height },
-    { kind: 's', x: width / 2, y: height },
-    { kind: 'sw', x: 0, y: height },
-    { kind: 'w', x: 0, y: height / 2 },
-  ];
+  if (allowResize) {
+    const handles: readonly { kind: HandleKind; x: number; y: number }[] = [
+      { kind: 'nw', x: 0, y: 0 },
+      { kind: 'n', x: width / 2, y: 0 },
+      { kind: 'ne', x: width, y: 0 },
+      { kind: 'e', x: width, y: height / 2 },
+      { kind: 'se', x: width, y: height },
+      { kind: 's', x: width / 2, y: height },
+      { kind: 'sw', x: 0, y: height },
+      { kind: 'w', x: 0, y: height / 2 },
+    ];
 
-  for (const h of handles) {
-    if (dist(localPt, h) <= handleRadius) {
-      return { kind: 'handle', handle: h.kind };
+    for (const h of handles) {
+      if (dist(localPt, h) <= handleRadius) {
+        return { kind: 'handle', handle: h.kind };
+      }
     }
   }
 
@@ -139,6 +148,7 @@ export function hitTestNodes(
   const handleRadius = (options.handleRadiusPx ?? 10) / safeZoom;
   const rotateOuter = (options.rotateOuterPx ?? 24) / safeZoom;
   const tolerance = (options.tolerancePx ?? 6) / safeZoom;
+  const allowResize = options.allowResize ?? true;
   const allowRotate = options.allowRotate ?? true;
 
   if (selectedIds.length > 0) {
@@ -147,25 +157,36 @@ export function hitTestNodes(
 
     if (selectedNodes.length === 1) {
       const node = selectedNodes[0];
-      const inv = invertMat2D(composeNodeMatrix(node));
-      if (inv) {
-        const localPt = transformPoint(inv, canvasPt);
-        const boxHit = hitTestBoxHandles(
-          localPt,
-          node.width,
-          node.height,
-          handleRadius,
-          rotateOuter,
-          allowRotate,
-        );
-        if (boxHit) {
-          return boxHit.kind === 'handle'
-            ? { kind: 'handle', nodeId: node.id, handle: boxHit.handle }
-            : { kind: 'rotate', nodeId: node.id, corner: boxHit.corner };
+      const caps = resolveNodeCapabilities(node, registry, options.capabilityPolicy);
+      const canResize = allowResize && caps.canResize;
+      const canRotate = allowRotate && caps.canRotate;
+      if (canResize || canRotate) {
+        const inv = invertMat2D(composeNodeMatrix(node));
+        if (inv) {
+          const localPt = transformPoint(inv, canvasPt);
+          const boxHit = hitTestBoxHandles(
+            localPt,
+            node.width,
+            node.height,
+            handleRadius,
+            rotateOuter,
+            canResize,
+            canRotate,
+          );
+          if (boxHit) {
+            return boxHit.kind === 'handle'
+              ? { kind: 'handle', nodeId: node.id, handle: boxHit.handle }
+              : { kind: 'rotate', nodeId: node.id, corner: boxHit.corner };
+          }
         }
       }
     } else if (selectedNodes.length > 1) {
-      const union = computeNodesBounds(selectedNodes);
+      const allCaps = selectedNodes.map((n) =>
+        resolveNodeCapabilities(n, registry, options.capabilityPolicy),
+      );
+      const canResize = allowResize && allCaps.every((c) => c.canResize);
+      const canRotate = allowRotate && allCaps.every((c) => c.canRotate);
+      const union = canResize || canRotate ? computeNodesBounds(selectedNodes) : null;
       if (union) {
         const localPt = { x: canvasPt.x - union.x, y: canvasPt.y - union.y };
         const boxHit = hitTestBoxHandles(
@@ -174,7 +195,8 @@ export function hitTestNodes(
           union.height,
           handleRadius,
           rotateOuter,
-          allowRotate,
+          canResize,
+          canRotate,
         );
         if (boxHit) {
           return boxHit.kind === 'handle'

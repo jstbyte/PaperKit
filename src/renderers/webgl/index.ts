@@ -1,4 +1,5 @@
-import type { AssetId, AssetStore } from '../../core/assets/asset-store.ts';
+import { selectPreviewBitmap, type AssetId, type AssetStore } from '../../core/assets/asset-store.ts';
+import type { BitmapLike } from '../../core/assets/types.ts';
 import type { NodeTypeRegistry } from '../../core/document/node-registry.ts';
 import {
   shapeNodeToPathCommands,
@@ -16,7 +17,13 @@ import {
   buildFilterLut,
   extractColorAdjustParams,
 } from '../../core/render/lut.ts';
+import { featherMaskRgba } from '../../core/render/mask-feather.ts';
+import {
+  rasterizeTextOverlay,
+  resolveClearColorRgba,
+} from '../../core/render/overlay-raster.ts';
 import type {
+  ClearColorInput,
   OverlayPrimitive,
   RenderBackend,
   RenderFrame,
@@ -45,6 +52,7 @@ import {
 /** Options for `createWebGLBackend`. */
 export interface WebGLBackendOptions {
   readonly antialias?: boolean;
+  readonly clearColor?: ClearColorInput;
 }
 
 interface GlMeshBuffers {
@@ -54,9 +62,14 @@ interface GlMeshBuffers {
 }
 
 interface GlTexEntry {
+  readonly assetId?: AssetId;
   readonly texture: WebGLTexture;
   readonly revision: number;
+  readonly width?: number;
+  readonly height?: number;
 }
+
+const MAX_INLINE_BITMAP_CACHE = 256;
 
 function makeMat4FromMat2D(
   out: Float32Array,
@@ -165,10 +178,12 @@ export class WebGLBackend implements RenderBackend {
   private readonly rectStrokeCache = new Map<string, TessellatedMesh>();
   private readonly nodeAssetMap = new Map<string, readonly AssetId[]>();
 
-  private readonly imageTextures = new Map<AssetId, GlTexEntry>();
+  private readonly imageTextures = new Map<string, GlTexEntry>();
   private readonly maskTextures = new Map<AssetId, GlTexEntry>();
+  private readonly featheredMasks = new Map<string, GlTexEntry>();
   private lutTextures = new WeakMap<readonly FilterEffect[], WebGLTexture>();
   private readonly trackedLuts: WebGLTexture[] = [];
+  private inlineBitmaps = new Map<BitmapLike, WebGLTexture>();
 
   private quadVbo: WebGLBuffer | null = null;
   private quadIbo: WebGLBuffer | null = null;
@@ -285,17 +300,11 @@ export class WebGLBackend implements RenderBackend {
     return entry;
   }
 
-  private getImageTexture(assetId: AssetId): WebGLTexture | null {
-    const asset = this.assets?.getImage(assetId);
-    if (!asset || !this.ctxState) return null;
-    const gl = this.ctxState.gl;
-
-    const cached = this.imageTextures.get(assetId);
-    if (cached && cached.revision === asset.revision) {
-      return cached.texture;
-    }
-    if (cached) gl.deleteTexture(cached.texture);
-
+  private uploadBitmapToNewTexture(bitmap: BitmapLike): WebGLTexture | null {
+    const gl = this.ctxState?.gl;
+    if (!gl) return null;
+    const w = Math.max(1, bitmap.width);
+    const h = Math.max(1, bitmap.height);
     const tex = gl.createTexture();
     if (!tex) return null;
     gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -304,24 +313,24 @@ export class WebGLBackend implements RenderBackend {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
-    const bmp = asset.bitmap as unknown as {
+    const bmp = bitmap as unknown as {
       data?: Uint8Array | Uint8ClampedArray;
     };
-    if (bmp.data && bmp.data.length >= asset.width * asset.height * 4) {
+    if (bmp.data && bmp.data.length >= w * h * 4) {
       gl.texImage2D(
         gl.TEXTURE_2D,
         0,
         gl.RGBA,
-        asset.width,
-        asset.height,
+        w,
+        h,
         0,
         gl.RGBA,
         gl.UNSIGNED_BYTE,
         bmp.data instanceof Uint8Array ? bmp.data : new Uint8Array(bmp.data),
       );
     } else if (
-      typeof ImageBitmap !== 'undefined' &&
-      asset.bitmap instanceof ImageBitmap
+      (typeof ImageBitmap !== 'undefined' && bitmap instanceof ImageBitmap) ||
+      (typeof OffscreenCanvas !== 'undefined' && bitmap instanceof OffscreenCanvas)
     ) {
       gl.texImage2D(
         gl.TEXTURE_2D,
@@ -329,20 +338,113 @@ export class WebGLBackend implements RenderBackend {
         gl.RGBA,
         gl.RGBA,
         gl.UNSIGNED_BYTE,
-        asset.bitmap as unknown as TexImageSource,
+        bitmap as unknown as TexImageSource,
       );
     }
-
-    this.imageTextures.set(assetId, { texture: tex, revision: asset.revision });
     return tex;
   }
 
-  private getMaskTexture(maskId: AssetId | null): WebGLTexture {
+  private getImageTexture(
+    assetId: AssetId,
+    targetWidthPx?: number,
+    targetHeightPx?: number,
+  ): WebGLTexture | null {
+    const asset = this.assets?.getImage(assetId);
+    if (!asset || !this.ctxState) return null;
+    const gl = this.ctxState.gl;
+
+    const chosenBitmap =
+      targetWidthPx !== undefined && targetHeightPx !== undefined
+        ? selectPreviewBitmap(asset, targetWidthPx, targetHeightPx)
+        : asset.bitmap;
+    const w = Math.max(1, chosenBitmap.width);
+    const h = Math.max(1, chosenBitmap.height);
+    const imgKey = `${assetId}:${w}x${h}`;
+
+    const cached = this.imageTextures.get(imgKey);
+    if (cached && cached.revision === asset.revision) {
+      return cached.texture;
+    }
+    for (const [k, prev] of Array.from(this.imageTextures.entries())) {
+      if (prev.assetId === assetId && prev.revision !== asset.revision) {
+        gl.deleteTexture(prev.texture);
+        this.imageTextures.delete(k);
+      }
+    }
+
+    const tex = this.uploadBitmapToNewTexture(chosenBitmap);
+    if (!tex) return null;
+    this.imageTextures.set(imgKey, {
+      assetId,
+      texture: tex,
+      revision: asset.revision,
+      width: w,
+      height: h,
+    });
+    return tex;
+  }
+
+  private getBitmapTexture(bitmap: BitmapLike): WebGLTexture | null {
+    const cached = this.inlineBitmaps.get(bitmap);
+    if (cached) {
+      this.inlineBitmaps.delete(bitmap);
+      this.inlineBitmaps.set(bitmap, cached);
+      return cached;
+    }
+    if (this.inlineBitmaps.size >= MAX_INLINE_BITMAP_CACHE) {
+      const oldest = this.inlineBitmaps.keys().next().value;
+      if (oldest !== undefined) {
+        const oldTex = this.inlineBitmaps.get(oldest);
+        if (oldTex) this.ctxState?.gl.deleteTexture(oldTex);
+        this.inlineBitmaps.delete(oldest);
+      }
+    }
+    const tex = this.uploadBitmapToNewTexture(bitmap);
+    if (!tex) return null;
+    this.inlineBitmaps.set(bitmap, tex);
+    return tex;
+  }
+
+  private getMaskTexture(
+    mask: MaskConfig | null,
+    nodeWidthPx: number = 0,
+    nodeHeightPx: number = 0,
+  ): WebGLTexture {
+    const maskId = mask?.assetId ?? null;
     if (!maskId || !this.ctxState) return this.defaultMaskTex!;
     const asset = this.assets?.getMask(maskId);
     if (!asset || asset.width <= 0 || asset.height <= 0 || asset.data.length === 0) {
       return this.defaultMaskTex!;
     }
+
+    const feather = mask?.feather ?? 0;
+    if (feather > 0 && nodeWidthPx > 0 && nodeHeightPx > 0) {
+      const fKey = `${maskId}:${asset.revision}:f${Math.round(feather * 100)}:${Math.round(nodeWidthPx)}x${Math.round(nodeHeightPx)}`;
+      const cached = this.featheredMasks.get(fKey);
+      if (cached && cached.revision === asset.revision) return cached.texture;
+      if (cached) {
+        this.ctxState.gl.deleteTexture(cached.texture);
+        this.featheredMasks.delete(fKey);
+      }
+      const { width, height, rgba } = featherMaskRgba(
+        asset,
+        feather,
+        nodeWidthPx,
+        nodeHeightPx,
+      );
+      const tex = this.createRgbaTexture(width, height, rgba);
+      if (this.featheredMasks.size >= 128) {
+        const oldest = this.featheredMasks.keys().next().value;
+        if (oldest !== undefined) {
+          const old = this.featheredMasks.get(oldest);
+          if (old) this.ctxState.gl.deleteTexture(old.texture);
+          this.featheredMasks.delete(oldest);
+        }
+      }
+      this.featheredMasks.set(fKey, { texture: tex, revision: asset.revision });
+      return tex;
+    }
+
     const cached = this.maskTextures.get(maskId);
     if (cached && cached.revision === asset.revision) return cached.texture;
     if (cached) this.ctxState.gl.deleteTexture(cached.texture);
@@ -389,8 +491,11 @@ export class WebGLBackend implements RenderBackend {
     if (this.canvas.width !== pixelW) this.canvas.width = pixelW;
     if (this.canvas.height !== pixelH) this.canvas.height = pixelH;
 
+    const [cr, cg, cb, ca] = resolveClearColorRgba(
+      frame.clearColor !== undefined ? frame.clearColor : this.options.clearColor,
+    );
     gl.viewport(0, 0, pixelW, pixelH);
-    gl.clearColor(0.94, 0.95, 0.96, 1);
+    gl.clearColor(cr, cg, cb, ca);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
     this.nodeAssetMap.clear();
@@ -471,7 +576,8 @@ export class WebGLBackend implements RenderBackend {
     const drawImageQuad = (opts: {
       readonly worldMat: Mat2D;
       readonly rect: Rect2D;
-      readonly assetId: AssetId;
+      readonly assetId?: AssetId;
+      readonly bitmap?: BitmapLike;
       readonly crop: CropRect;
       readonly mask: MaskConfig | null;
       readonly filters: readonly FilterEffect[];
@@ -479,8 +585,18 @@ export class WebGLBackend implements RenderBackend {
       readonly homography: HomographyMatrix | null;
       readonly opacity: number;
       readonly blendMode: BlendMode;
+      readonly previewScale?: number;
     }): void => {
-      const imgTex = this.getImageTexture(opts.assetId);
+      const scale = opts.previewScale ?? frame.viewport.zoom * frame.dpr;
+      const targetW =
+        (Math.abs(opts.rect.width) * scale) / Math.max(0.05, Math.abs(opts.crop.width));
+      const targetH =
+        (Math.abs(opts.rect.height) * scale) / Math.max(0.05, Math.abs(opts.crop.height));
+      const imgTex = opts.bitmap
+        ? this.getBitmapTexture(opts.bitmap)
+        : opts.assetId
+          ? this.getImageTexture(opts.assetId, targetW, targetH)
+          : null;
       if (!imgTex || !this.quadVbo || !this.quadIbo) return;
       const prog = this.programs!.image;
       applyWebGLBlendMode(gl, opts.blendMode);
@@ -528,7 +644,10 @@ export class WebGLBackend implements RenderBackend {
       gl.uniform1i(prog.uLut, 1);
 
       gl.activeTexture(gl.TEXTURE2);
-      gl.bindTexture(gl.TEXTURE_2D, this.getMaskTexture(opts.mask?.assetId ?? null));
+      gl.bindTexture(
+        gl.TEXTURE_2D,
+        this.getMaskTexture(opts.mask, opts.rect.width, opts.rect.height),
+      );
       gl.uniform1i(prog.uMask, 2);
 
       gl.bindBuffer(gl.ARRAY_BUFFER, this.quadVbo);
@@ -540,7 +659,11 @@ export class WebGLBackend implements RenderBackend {
 
     const drawOverlay = (ov: OverlayPrimitive): void => {
       const baseMat = ov.space === 'canvas' ? screenMat : screenSpaceMat;
-      const strokeW = ov.strokeWidth ?? 1 / (ov.space === 'canvas' ? frame.viewport.zoom : 1);
+      const defaultStrokeW = 1 / (ov.space === 'canvas' ? frame.viewport.zoom : 1);
+      const strokeW =
+        'strokeWidth' in ov && ov.strokeWidth !== undefined
+          ? ov.strokeWidth
+          : defaultStrokeW;
 
       if (ov.kind === 'rect') {
         const { x, y, width, height } = ov.rect;
@@ -662,9 +785,75 @@ export class WebGLBackend implements RenderBackend {
         return;
       }
 
+      if (ov.kind === 'image') {
+        const { x, y, width, height } = ov.rect;
+        const imgMat =
+          ov.rotationDeg && ov.rotationDeg !== 0
+            ? multiplyMat2D(
+                baseMat,
+                composeNodeMatrix({
+                  x,
+                  y,
+                  width,
+                  height,
+                  rotationDeg: ov.rotationDeg,
+                  flipX: false,
+                  flipY: false,
+                }),
+              )
+            : multiplyMat2D(baseMat, [1, 0, 0, 1, x, y]);
+        drawImageQuad({
+          worldMat: imgMat,
+          rect: { x: 0, y: 0, width, height },
+          assetId: ov.assetId,
+          bitmap: ov.bitmap,
+          crop: { x: 0, y: 0, width: 1, height: 1 },
+          mask: null,
+          filters: [],
+          backgroundColor: null,
+          homography: null,
+          opacity: ov.opacity ?? 1,
+          blendMode: 'normal',
+          previewScale: ov.space === 'canvas' ? frame.viewport.zoom * frame.dpr : frame.dpr,
+        });
+        return;
+      }
+
+      if (ov.kind === 'text') {
+        const scale = ov.space === 'canvas' ? frame.viewport.zoom * frame.dpr : frame.dpr;
+        const raster = rasterizeTextOverlay(ov, scale);
+        if (!raster) return;
+        const textMat = multiplyMat2D(baseMat, [1, 0, 0, 1, ov.x, ov.y]);
+        drawImageQuad({
+          worldMat: textMat,
+          rect: {
+            x: raster.offsetX,
+            y: raster.offsetY,
+            width: raster.logicalWidth,
+            height: raster.logicalHeight,
+          },
+          bitmap: raster.bitmap,
+          crop: { x: 0, y: 0, width: 1, height: 1 },
+          mask: null,
+          filters: [],
+          backgroundColor: null,
+          homography: null,
+          opacity: ov.opacity ?? 1,
+          blendMode: 'normal',
+          previewScale: scale,
+        });
+        return;
+      }
+
       const contours = flattenPathContours(ov.commands, 0.5).map((c) => c.points);
       if (ov.fill) {
-        drawTransientSolid(baseMat, tessellateFill(contours, 'nonzero'), ov.fill, 1, 'normal');
+        drawTransientSolid(
+          baseMat,
+          tessellateFill(contours, ov.fillRule ?? 'nonzero'),
+          ov.fill,
+          1,
+          'normal',
+        );
       }
       if (ov.stroke) {
         drawTransientSolid(
@@ -869,6 +1058,42 @@ export class WebGLBackend implements RenderBackend {
         1,
         'normal',
       );
+
+      if (sel.showHandles !== false && this.quadVbo && this.quadIbo) {
+        const handleSize = 8 / Math.max(0.01, frame.viewport.zoom);
+        const half = handleSize / 2;
+        const handleMesh = this.getCachedRectStrokeMesh(handleSize, handleSize, strokeW);
+        const handles: readonly { x: number; y: number }[] = [
+          { x: 0, y: 0 },
+          { x: width / 2, y: 0 },
+          { x: width, y: 0 },
+          { x: width, y: height / 2 },
+          { x: width, y: height },
+          { x: width / 2, y: height },
+          { x: 0, y: height },
+          { x: 0, y: height / 2 },
+        ];
+        for (const h of handles) {
+          const hx = h.x - half;
+          const hy = h.y - half;
+          drawSolidBuffers(
+            multiplyMat2D(boxMat, [handleSize, 0, 0, handleSize, hx, hy]),
+            this.quadVbo,
+            this.quadIbo,
+            6,
+            '#ffffff',
+            1,
+            'normal',
+          );
+          drawPersistentSolid(
+            multiplyMat2D(boxMat, [1, 0, 0, 1, hx, hy]),
+            handleMesh,
+            '#2563eb',
+            1,
+            'normal',
+          );
+        }
+      }
     }
   }
 
@@ -905,15 +1130,22 @@ export class WebGLBackend implements RenderBackend {
     const gl = this.ctxState.gl;
     const targets = [...(this.nodeAssetMap.get(nodeId) ?? []), nodeId];
     for (const id of targets) {
-      const img = this.imageTextures.get(id);
-      if (img) {
-        gl.deleteTexture(img.texture);
-        this.imageTextures.delete(id);
+      for (const [k, img] of Array.from(this.imageTextures.entries())) {
+        if (img.assetId === id) {
+          gl.deleteTexture(img.texture);
+          this.imageTextures.delete(k);
+        }
       }
       const mask = this.maskTextures.get(id);
       if (mask) {
         gl.deleteTexture(mask.texture);
         this.maskTextures.delete(id);
+      }
+      for (const [k, entry] of Array.from(this.featheredMasks.entries())) {
+        if (k.startsWith(`${id}:`)) {
+          gl.deleteTexture(entry.texture);
+          this.featheredMasks.delete(k);
+        }
       }
     }
   }
@@ -933,7 +1165,9 @@ export class WebGLBackend implements RenderBackend {
       if (this.transientIbo) gl.deleteBuffer(this.transientIbo);
       for (const e of this.imageTextures.values()) gl.deleteTexture(e.texture);
       for (const e of this.maskTextures.values()) gl.deleteTexture(e.texture);
+      for (const e of this.featheredMasks.values()) gl.deleteTexture(e.texture);
       for (const t of this.trackedLuts) gl.deleteTexture(t);
+      for (const t of this.inlineBitmaps.values()) gl.deleteTexture(t);
       if (this.defaultMaskTex) gl.deleteTexture(this.defaultMaskTex);
       if (this.identityLutTex) gl.deleteTexture(this.identityLutTex);
       if (this.programs) {
@@ -943,10 +1177,12 @@ export class WebGLBackend implements RenderBackend {
     }
     this.meshCache = new WeakMap();
     this.lutTextures = new WeakMap();
+    this.inlineBitmaps.clear();
     this.trackedMeshes.length = 0;
     this.nodeAssetMap.clear();
     this.imageTextures.clear();
     this.maskTextures.clear();
+    this.featheredMasks.clear();
     this.trackedLuts.length = 0;
     this.quadVbo = null;
     this.quadIbo = null;

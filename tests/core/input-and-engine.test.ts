@@ -4,10 +4,18 @@ import type { PluginDefinition } from '../../src/core/plugins/types.ts';
 import {
   createDefaultPathNode,
   createDefaultShapeNode,
+  type CustomNode,
   type GroupNode,
+  type SceneNode,
 } from '../../src/core/document/types.ts';
+import { NodeTypeRegistry } from '../../src/core/document/node-registry.ts';
 import { hitTestNodes } from '../../src/core/input/hit-test.ts';
+import { InteractionHost, type DropTarget } from '../../src/core/input/interaction-host.ts';
 import type { RenderBackend, RenderFrame } from '../../src/core/render/types.ts';
+import {
+  rasterizeTextOverlay,
+  resolveClearColorRgba,
+} from '../../src/core/render/overlay-raster.ts';
 
 describe('hitTestNodes', () => {
   it('hits PathNode open strokes, ShapeNode ellipses accurately, atomic GroupNodes, and corner handles', () => {
@@ -162,5 +170,188 @@ describe('PaperEngine lifecycle & ViewportHost', () => {
     engine.detachRenderer();
     expect(backend.dispose).toHaveBeenCalledTimes(1);
     engine.dispose();
+  });
+
+  it('enforces per-node transform capability policies in hitTestNodes and ViewportHost showHandles', async () => {
+    const registry = new NodeTypeRegistry();
+    interface PinNode extends CustomNode {
+      readonly kind: 'pin';
+    }
+    registry.register<PinNode>({
+      kind: 'pin',
+      getCapabilities: () => ({ canDrag: true, canResize: false, canRotate: false, canPinch: false }),
+    });
+
+    const engine = createPaperEngine([], { registry });
+    engine.viewport.setViewportSize(500, 500);
+    engine.viewport.setTransform(1, 0, 0);
+
+    const pin: PinNode = {
+      id: 'pin-1',
+      kind: 'pin',
+      name: 'Pin',
+      visible: true,
+      locked: false,
+      x: 100,
+      y: 100,
+      width: 100,
+      height: 100,
+      rotationDeg: 0,
+      flipX: false,
+      flipY: false,
+      opacity: 1,
+      blendMode: 'normal',
+      stroke: null,
+      data: {},
+    };
+    const rect = createDefaultShapeNode('rect', {
+      id: 'rect-1',
+      x: 260,
+      y: 100,
+      width: 100,
+      height: 100,
+    });
+    engine.doc.addNodes([pin, rect]);
+
+    const policy = (n: SceneNode) =>
+      engine.interaction.getNodeCapabilities(n, engine.nodes, engine.doc.state$.get());
+
+    // Pin corner (100, 100) should hit body rather than handle, and outer corner should not hit rotate
+    expect(
+      hitTestNodes(
+        engine.doc.state$.get().nodes,
+        ['pin-1'],
+        { x: 100, y: 100 },
+        1,
+        { capabilityPolicy: policy },
+        registry,
+      ),
+    ).toEqual({ kind: 'body', nodeId: 'pin-1' });
+    expect(
+      hitTestNodes(
+        engine.doc.state$.get().nodes,
+        ['pin-1'],
+        { x: 86, y: 86 },
+        1,
+        { capabilityPolicy: policy },
+        registry,
+      ),
+    ).toEqual({ kind: 'none' });
+
+    // ViewportHost passes showHandles: false for pin-1 and showHandles: true for rect-1
+    const frames: RenderFrame[] = [];
+    await engine.attachRenderer({} as HTMLCanvasElement, {
+      kind: 'mock',
+      init: async () => {},
+      renderFrame: (f) => frames.push(f),
+      invalidateNode: () => {},
+      dispose: () => {},
+    });
+    engine.doc.setSelection(['pin-1']);
+    engine.renderNow();
+    expect(frames.at(-1)?.selectionOverlay?.showHandles).toBe(false);
+
+    engine.doc.setSelection(['rect-1']);
+    engine.renderNow();
+    expect(frames.at(-1)?.selectionOverlay?.showHandles).toBe(true);
+
+    // InteractionHost policy can restrict rect-1 resize dynamically
+    const unsubPolicy = engine.interaction.registerTransformPolicy((n) =>
+      n.id === 'rect-1' ? { canResize: false } : null,
+    );
+    engine.renderNow();
+    expect(frames.at(-1)?.selectionOverlay?.showHandles).toBe(false);
+    unsubPolicy();
+    engine.dispose();
+  });
+
+  it('orders DropTargets by priority and hitTest during dragNodeMove and dropNodeAt', () => {
+    const host = new InteractionHost();
+    const calls: string[] = [];
+
+    const low: DropTarget = {
+      id: 'low',
+      priority: 1,
+      hitTest: (pt) => pt.x >= 0 && pt.x <= 200 && pt.y >= 0 && pt.y <= 200,
+      onDragMove: (bounds, info) => calls.push(`low:move:${info?.nodeIds.join(',')}:${bounds.x}`),
+      onDragLeave: () => calls.push('low:leave'),
+      handleDrop: () => {
+        calls.push('low:drop');
+        return true;
+      },
+    };
+    const high: DropTarget = {
+      id: 'high',
+      priority: 10,
+      hitTest: (pt) => pt.x >= 50 && pt.x <= 150 && pt.y >= 50 && pt.y <= 150,
+      onDragMove: (bounds, info) => calls.push(`high:move:${info?.nodeIds.join(',')}:${bounds.x}`),
+      onDragLeave: () => calls.push('high:leave'),
+      handleDrop: (_payload, pt) => {
+        calls.push(`high:drop:${pt.x},${pt.y}`);
+        return true;
+      },
+    };
+
+    host.registerDropTarget(low);
+    host.registerDropTarget(high);
+
+    host.dragNodeMove({ x: 80, y: 80, width: 40, height: 40 }, { nodeIds: ['n1'], canvasPt: { x: 100, y: 100 } });
+    expect(calls).toContain('high:move:n1:80');
+    expect(calls).not.toContain('low:move:n1:80');
+
+    expect(host.dropNodeAt({ kind: 'nodes', nodeIds: ['n1'], bounds: { x: 80, y: 80, width: 40, height: 40 } }, { x: 100, y: 100 })).toBe(true);
+    expect(calls).toContain('high:drop:100,100');
+    expect(calls).not.toContain('low:drop');
+
+    // dropNodeAt forwards NodeDropPayload.bounds to target.hitTest(canvasPt, bounds)
+    const seenBounds: Array<{ x: number; width: number } | undefined> = [];
+    const boundsAware: DropTarget = {
+      id: 'bounds-aware',
+      priority: 20,
+      hitTest: (_pt, bounds) => {
+        seenBounds.push(bounds ? { x: bounds.x, width: bounds.width } : undefined);
+        return Boolean(bounds && bounds.width === 40);
+      },
+      handleDrop: () => true,
+    };
+    host.registerDropTarget(boundsAware);
+    expect(
+      host.dropNodeAt(
+        { kind: 'nodes', nodeIds: ['n1'], bounds: { x: 80, y: 80, width: 40, height: 40 } },
+        { x: 100, y: 100 },
+      ),
+    ).toBe(true);
+    expect(seenBounds).toEqual([{ x: 80, width: 40 }]);
+  });
+
+  it('resolves clearColor variants and rasterizes text overlay metrics', () => {
+    expect(resolveClearColorRgba(undefined)).toEqual([0.94, 0.95, 0.96, 1]);
+    expect(resolveClearColorRgba(null)).toEqual([0, 0, 0, 0]);
+    expect(resolveClearColorRgba('transparent')).toEqual([0, 0, 0, 0]);
+    expect(resolveClearColorRgba([0, 0, 0, 0])).toEqual([0, 0, 0, 0]);
+    expect(resolveClearColorRgba('rgba(200, 100, 50, 0.5)')).toEqual([
+      expect.closeTo((200 / 255) * (128 / 255), 3),
+      expect.closeTo((100 / 255) * (128 / 255), 3),
+      expect.closeTo((50 / 255) * (128 / 255), 3),
+      expect.closeTo(128 / 255, 3),
+    ]);
+
+    const leftTop = rasterizeTextOverlay({
+      kind: 'text',
+      space: 'screen',
+      x: 20,
+      y: 30,
+      text: '120 mm',
+      fontSize: 12,
+      align: 'center',
+      baseline: 'middle',
+      backgroundColor: 'rgba(15, 23, 42, 0.8)',
+      padding: 4,
+    });
+    expect(leftTop).not.toBeNull();
+    expect(leftTop!.logicalWidth).toBeGreaterThan(20);
+    expect(leftTop!.logicalHeight).toBeGreaterThan(12);
+    expect(leftTop!.offsetX).toBeCloseTo(-leftTop!.logicalWidth / 2, 3);
+    expect(leftTop!.offsetY).toBeCloseTo(-leftTop!.logicalHeight / 2, 3);
   });
 });

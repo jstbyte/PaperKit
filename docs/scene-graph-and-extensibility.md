@@ -4,7 +4,7 @@
 
 Every node extends `BaseNode` (`id`, `kind`, `name`, `visible`, `locked`, `x`, `y`, `width`, `height`, `rotationDeg`, `flipX`, `flipY`, `opacity`, `blendMode`, `stroke`, `meta`):
 
-- **`ImageNode` (`kind: 'image'`):** References `assetId` in `AssetStore`, normalized `crop` (`[0..1]`), optional `homography` (`HomographyMatrix`), `backgroundColor`, `mask` (`{ assetId, feather, inverted }`), and `filters: readonly FilterEffect[]`.
+- **`ImageNode` (`kind: 'image'`):** References `assetId` in `AssetStore`, normalized `crop` (supporting out-of-bounds padding), optional `homography` (`HomographyMatrix`), `backgroundColor`, `mask` (`{ assetId, feather, inverted }`), and `filters: readonly FilterEffect[]`.
 - **`PathNode` (`kind: 'path'`):** Unscaled `viewBox` + `commands: readonly PathCommand[]` (`M`, `L`, `Q`, `C`, `Z`), `closed`, `fillRule` (`'nonzero' | 'evenodd'`), `fill`, `stroke`. Resizing updates `width`/`height` non-destructively while keeping `stroke.width` in canonical pixels.
 - **`ShapeNode` (`kind: 'shape'`):** `shape: 'rect' | 'ellipse' | 'polygon' | 'line'`, optional `cornerRadius` (for `'rect'`) and `sides` (for `'polygon'`), `fill`, `stroke`.
 - **`GroupNode` (`kind: 'group'`):** Atomic group containing `children: readonly SceneNode[]` in group-local `[0..width, 0..height]` coordinates.
@@ -82,6 +82,8 @@ engine.nodes.register<BadgeNode>({
 - `{ kind: 'mesh', mesh, fill, stroke, opacity?, blendMode? }`
 - `{ kind: 'path', commands, closed, fillRule, fill, stroke }`
 - `{ kind: 'quad', assetId, rect, crop?, mask?, filters?, backgroundColor?, homography? }`
+
+Per-node transform capabilities (`canDrag`, `canResize`, `canRotate`, `canPinch`) can be restricted via `NodeTypeHandler.getCapabilities` or `engine.interaction.registerTransformPolicy(policy)` (which also controls `hitTestNodes`, `gesturesPlugin`, and `selectionOverlay.showHandles`).
 
 ---
 

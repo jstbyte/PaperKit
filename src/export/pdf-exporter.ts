@@ -16,15 +16,11 @@ import {
   type StrokeStyle,
 } from '../core/document/types.ts';
 import { getCachedNodeAabb, rectsIntersect } from '../core/input/hit-test.ts';
-import {
-  applyLutToRgba,
-  buildFilterLut,
-  extractColorAdjustParams,
-} from '../core/render/lut.ts';
 import { parseColor } from '../utils/color.ts';
 import { composeNodeMatrix, type Mat2D } from '../utils/matrix.ts';
 import { scalePathCommands, type PathCommand } from '../utils/path.ts';
 import { pxToPt } from '../utils/units.ts';
+import { renderImageNodeToRgba } from './image-processor.ts';
 import {
   PAPERKIT_DOCUMENT_ATTACHMENT,
   PAPERKIT_MANIFEST_ATTACHMENT,
@@ -86,71 +82,6 @@ async function encodeJpegFromRgba(
   }
 }
 
-function applyCropRgba(
-  src: Uint8Array | Uint8ClampedArray,
-  srcW: number,
-  srcH: number,
-  crop: ImageNode['crop'],
-): { readonly width: number; readonly height: number; readonly data: Uint8Array } {
-  const sx = Math.min(srcW - 1, Math.max(0, Math.round(crop.x * srcW)));
-  const sy = Math.min(srcH - 1, Math.max(0, Math.round(crop.y * srcH)));
-  const sw = Math.min(srcW - sx, Math.max(1, Math.round(crop.width * srcW)));
-  const sh = Math.min(srcH - sy, Math.max(1, Math.round(crop.height * srcH)));
-  if (sx === 0 && sy === 0 && sw === srcW && sh === srcH) {
-    return {
-      width: srcW,
-      height: srcH,
-      data: new Uint8Array(src.subarray(0, srcW * srcH * 4)),
-    };
-  }
-  const out = new Uint8Array(sw * sh * 4);
-  for (let y = 0; y < sh; y++) {
-    const srcOff = ((sy + y) * srcW + sx) * 4;
-    out.set(src.subarray(srcOff, srcOff + sw * 4), y * sw * 4);
-  }
-  return { width: sw, height: sh, data: out };
-}
-
-function applyMaskAndBackgroundRgba(
-  rgba: Uint8Array,
-  w: number,
-  h: number,
-  node: ImageNode,
-  assets: AssetStore,
-): void {
-  if (node.mask) {
-    const mask = assets.getMask(node.mask.assetId);
-    if (mask && mask.width > 0 && mask.height > 0 && mask.data.length > 0) {
-      for (let y = 0; y < h; y++) {
-        const my = Math.min(mask.height - 1, Math.floor((y / h) * mask.height));
-        for (let x = 0; x < w; x++) {
-          const mx = Math.min(mask.width - 1, Math.floor((x / w) * mask.width));
-          const rawM = mask.data[my * mask.width + mx] / 255;
-          const alpha = node.mask.inverted ? 1 - rawM : rawM;
-          const idx = (y * w + x) * 4 + 3;
-          rgba[idx] = Math.round(rgba[idx] * alpha);
-        }
-      }
-    }
-  }
-  if (node.backgroundColor) {
-    const bg = parseColor(node.backgroundColor);
-    if (bg && bg.a > 0) {
-      const bgA = bg.a / 255;
-      for (let i = 0; i < rgba.length; i += 4) {
-        const fgA = rgba[i + 3] / 255;
-        const outA = fgA + bgA * (1 - fgA);
-        if (outA > 1e-6) {
-          rgba[i] = Math.round((rgba[i] * fgA + bg.r * bgA * (1 - fgA)) / outA);
-          rgba[i + 1] = Math.round((rgba[i + 1] * fgA + bg.g * bgA * (1 - fgA)) / outA);
-          rgba[i + 2] = Math.round((rgba[i + 2] * fgA + bg.b * bgA * (1 - fgA)) / outA);
-          rgba[i + 3] = Math.round(outA * 255);
-        }
-      }
-    }
-  }
-}
-
 async function rasterizeImageNode(
   node: ImageNode,
   assets: AssetStore,
@@ -160,83 +91,26 @@ async function rasterizeImageNode(
   const asset = assets.getImage(node.assetId);
   if (!asset || asset.width <= 0 || asset.height <= 0) return null;
 
-  const bmpData = (asset.bitmap as unknown as { data?: Uint8Array | Uint8ClampedArray }).data;
-  if (bmpData && bmpData.length >= asset.width * asset.height * 4) {
-    const cropped = applyCropRgba(bmpData, asset.width, asset.height, node.crop);
-    if (node.filters.length > 0) {
-      const lut = buildFilterLut(node.filters);
-      const { saturation } = extractColorAdjustParams(node.filters);
-      applyLutToRgba(cropped.data, lut, saturation);
-    }
-    applyMaskAndBackgroundRgba(cropped.data, cropped.width, cropped.height, node, assets);
-    if (imageFormat === 'jpeg' && isRgbaOpaque(cropped.data)) {
-      const jpegBytes = await encodeJpegFromRgba(
-        cropped.width,
-        cropped.height,
-        cropped.data,
-        imageQuality,
-      );
-      if (jpegBytes) {
-        return { format: 'jpeg', bytes: jpegBytes };
-      }
-    }
-    return {
-      format: 'png',
-      bytes: await encodeRgbaPng(cropped.width, cropped.height, cropped.data),
-    };
+  let outW = Math.min(4096, Math.max(1, Math.round(Math.abs(node.crop.width) * asset.width)));
+  let outH = Math.min(4096, Math.max(1, Math.round(Math.abs(node.crop.height) * asset.height)));
+  if ((node.mask?.feather ?? 0) > 0 || node.homography) {
+    outW = Math.min(4096, Math.max(outW, Math.round(node.width)));
+    outH = Math.min(4096, Math.max(outH, Math.round(node.height)));
   }
 
-  if (typeof OffscreenCanvas !== 'undefined') {
-    const sx = Math.max(0, Math.round(node.crop.x * asset.width));
-    const sy = Math.max(0, Math.round(node.crop.y * asset.height));
-    const sw = Math.max(1, Math.round(node.crop.width * asset.width));
-    const sh = Math.max(1, Math.round(node.crop.height * asset.height));
-    const canvas = new OffscreenCanvas(sw, sh);
-    const ctx = canvas.getContext('2d');
-    if (ctx) {
-      ctx.drawImage(
-        asset.bitmap as unknown as CanvasImageSource,
-        sx,
-        sy,
-        sw,
-        sh,
-        0,
-        0,
-        sw,
-        sh,
-      );
-      let opaque = false;
-      if (node.filters.length > 0 || node.mask || node.backgroundColor || imageFormat === 'jpeg') {
-        const imgData = ctx.getImageData(0, 0, sw, sh);
-        if (node.filters.length > 0) {
-          const lut = buildFilterLut(node.filters);
-          const { saturation } = extractColorAdjustParams(node.filters);
-          applyLutToRgba(imgData.data, lut, saturation);
-        }
-        const buf = new Uint8Array(imgData.data.buffer, imgData.data.byteOffset, imgData.data.byteLength);
-        if (node.mask || node.backgroundColor) {
-          applyMaskAndBackgroundRgba(buf, sw, sh, node, assets);
-        }
-        if (node.filters.length > 0 || node.mask || node.backgroundColor) {
-          ctx.putImageData(imgData, 0, 0);
-        }
-        opaque = isRgbaOpaque(buf);
-      }
+  const rgba = renderImageNodeToRgba(node, assets, outW, outH);
+  if (!rgba) return null;
 
-      const wantsJpeg = imageFormat === 'jpeg' && opaque;
-      const mimeType = wantsJpeg ? 'image/jpeg' : 'image/png';
-      const blob = await canvas.convertToBlob({
-        type: mimeType,
-        quality: wantsJpeg ? imageQuality : undefined,
-      });
-      return {
-        format: wantsJpeg ? 'jpeg' : 'png',
-        bytes: new Uint8Array(await blob.arrayBuffer()),
-      };
+  if (imageFormat === 'jpeg' && isRgbaOpaque(rgba)) {
+    const jpegBytes = await encodeJpegFromRgba(outW, outH, rgba, imageQuality);
+    if (jpegBytes) {
+      return { format: 'jpeg', bytes: jpegBytes };
     }
   }
-
-  return null;
+  return {
+    format: 'png',
+    bytes: await encodeRgbaPng(outW, outH, rgba),
+  };
 }
 
 async function readAssetRawPng(
@@ -596,12 +470,16 @@ export async function exportDocumentPdf(
         const maskAsset = imgNode.mask ? assets.getMask(imgNode.mask.assetId) : undefined;
         const imageFormat = options.imageFormat ?? 'png';
         const imageQuality = Math.max(0.1, Math.min(1, options.imageQuality ?? 0.92));
+        const needsSizeKey = (imgNode.mask?.feather ?? 0) > 0 || Boolean(imgNode.homography);
         const cacheKey = JSON.stringify([
           imgNode.assetId,
           imgAsset?.revision ?? 0,
           imgNode.crop,
+          imgNode.homography ?? null,
           imgNode.mask ?? null,
           maskAsset?.revision ?? 0,
+          needsSizeKey ? imgNode.width : null,
+          needsSizeKey ? imgNode.height : null,
           imgNode.backgroundColor ?? null,
           imgNode.filters,
           imageFormat,

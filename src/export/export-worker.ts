@@ -1,4 +1,5 @@
-import type { AssetStore } from '../core/assets/asset-store.ts';
+import { AssetStore } from '../core/assets/asset-store.ts';
+import type { BitmapLike } from '../core/assets/types.ts';
 import {
   computeNodesBounds,
   shapeNodeToPathCommands,
@@ -10,13 +11,9 @@ import {
   type SceneNode,
   type ShapeNode,
 } from '../core/document/types.ts';
-import {
-  applyLutToRgba,
-  buildFilterLut,
-  extractColorAdjustParams,
-} from '../core/render/lut.ts';
 import { composeNodeMatrix } from '../utils/matrix.ts';
 import { scalePathCommands, type PathCommand } from '../utils/path.ts';
+import { renderImageNodeToRgba } from './image-processor.ts';
 
 /** Options for rasterizing a document page to a `Blob`. */
 export interface RasterExportOptions {
@@ -24,7 +21,52 @@ export interface RasterExportOptions {
   readonly format?: 'image/png' | 'image/jpeg';
   readonly quality?: number;
   readonly scale?: number;
+  readonly useWorker?: boolean;
+  readonly workerFactory?: () => Worker;
 }
+
+export interface SerializedWorkerImageAsset {
+  readonly id: string;
+  readonly width: number;
+  readonly height: number;
+  readonly bitmap?: ImageBitmap;
+  readonly rgba?: Uint8Array;
+  readonly mimeType?: string;
+  readonly name?: string;
+}
+
+export interface SerializedWorkerMaskAsset {
+  readonly id: string;
+  readonly width: number;
+  readonly height: number;
+  readonly data: Uint8Array;
+}
+
+export interface RasterWorkerRequest {
+  readonly id: number;
+  readonly doc: DocumentState;
+  readonly images: readonly SerializedWorkerImageAsset[];
+  readonly masks: readonly SerializedWorkerMaskAsset[];
+  readonly options: {
+    readonly pageId?: string;
+    readonly format?: 'image/png' | 'image/jpeg';
+    readonly quality?: number;
+    readonly scale?: number;
+  };
+}
+
+export type RasterWorkerResponse =
+  | {
+      readonly id: number;
+      readonly ok: true;
+      readonly buffer: ArrayBuffer;
+      readonly mimeType: string;
+    }
+  | {
+      readonly id: number;
+      readonly ok: false;
+      readonly error: string;
+    };
 
 function replayPath2D(
   ctx: OffscreenCanvasRenderingContext2D,
@@ -77,6 +119,7 @@ function drawNode2D(
   ctx: OffscreenCanvasRenderingContext2D,
   node: SceneNode,
   assets: AssetStore,
+  exportScale: number,
 ): void {
   if (!node.visible || node.opacity <= 0) return;
 
@@ -95,7 +138,7 @@ function drawNode2D(
 
   if (node.kind === 'group' && 'children' in node) {
     for (const child of (node as GroupNode).children) {
-      drawNode2D(ctx, child, assets);
+      drawNode2D(ctx, child, assets, exportScale);
     }
     ctx.restore();
     return;
@@ -104,53 +147,50 @@ function drawNode2D(
   if (node.kind === 'image') {
     const img = node as ImageNode;
     const asset = assets.getImage(img.assetId);
-    if (img.backgroundColor) {
-      ctx.fillStyle = img.backgroundColor;
-      ctx.fillRect(0, 0, img.width, img.height);
-    }
     if (asset && typeof OffscreenCanvas !== 'undefined') {
-      const sx = Math.max(0, Math.round(img.crop.x * asset.width));
-      const sy = Math.max(0, Math.round(img.crop.y * asset.height));
-      const sw = Math.max(1, Math.round(img.crop.width * asset.width));
-      const sh = Math.max(1, Math.round(img.crop.height * asset.height));
-      const mask = img.mask ? assets.getMask(img.mask.assetId) : undefined;
-      if (img.filters.length > 0 || (mask && mask.width > 0 && mask.height > 0)) {
-        const scratch = new OffscreenCanvas(sw, sh);
-        const sctx = scratch.getContext('2d');
-        if (sctx) {
-          sctx.drawImage(
-            asset.bitmap as unknown as CanvasImageSource,
-            sx,
-            sy,
-            sw,
-            sh,
-            0,
-            0,
-            sw,
-            sh,
-          );
-          const data = sctx.getImageData(0, 0, sw, sh);
-          if (img.filters.length > 0) {
-            const lut = buildFilterLut(img.filters);
-            const { saturation } = extractColorAdjustParams(img.filters);
-            applyLutToRgba(data.data, lut, saturation);
+      const bmp = asset.bitmap;
+      const isCanvasSource =
+        (typeof ImageBitmap !== 'undefined' && bmp instanceof ImageBitmap) ||
+        (typeof OffscreenCanvas !== 'undefined' && bmp instanceof OffscreenCanvas) ||
+        (typeof HTMLImageElement !== 'undefined' && bmp instanceof HTMLImageElement) ||
+        (typeof HTMLCanvasElement !== 'undefined' && bmp instanceof HTMLCanvasElement) ||
+        (typeof SVGImageElement !== 'undefined' && bmp instanceof SVGImageElement) ||
+        (typeof VideoFrame !== 'undefined' && bmp instanceof VideoFrame);
+      const outOfBoundsCrop =
+        img.crop.x < 0 ||
+        img.crop.y < 0 ||
+        img.crop.x + img.crop.width > 1 ||
+        img.crop.y + img.crop.height > 1;
+      const needsPixelPipeline =
+        !isCanvasSource ||
+        Boolean(img.homography) ||
+        outOfBoundsCrop ||
+        img.filters.length > 0 ||
+        Boolean(img.mask);
+
+      if (needsPixelPipeline) {
+        const outW = Math.max(1, Math.round(img.width * exportScale));
+        const outH = Math.max(1, Math.round(img.height * exportScale));
+        const rgba = renderImageNodeToRgba(img, assets, outW, outH);
+        if (rgba) {
+          const scratch = new OffscreenCanvas(outW, outH);
+          const sctx = scratch.getContext('2d');
+          if (sctx) {
+            const clamped = new Uint8ClampedArray(rgba.byteLength);
+            clamped.set(rgba);
+            sctx.putImageData(new ImageData(clamped, outW, outH), 0, 0);
+            ctx.drawImage(scratch, 0, 0, img.width, img.height);
           }
-          if (mask && mask.width > 0 && mask.height > 0 && mask.data.length > 0) {
-            for (let y = 0; y < sh; y++) {
-              const my = Math.min(mask.height - 1, Math.floor((y / sh) * mask.height));
-              for (let x = 0; x < sw; x++) {
-                const mx = Math.min(mask.width - 1, Math.floor((x / sw) * mask.width));
-                const rawM = mask.data[my * mask.width + mx] / 255;
-                const alpha = img.mask!.inverted ? 1 - rawM : rawM;
-                const idx = (y * sw + x) * 4 + 3;
-                data.data[idx] = Math.round(data.data[idx] * alpha);
-              }
-            }
-          }
-          sctx.putImageData(data, 0, 0);
-          ctx.drawImage(scratch, 0, 0, img.width, img.height);
         }
       } else {
+        if (img.backgroundColor) {
+          ctx.fillStyle = img.backgroundColor;
+          ctx.fillRect(0, 0, img.width, img.height);
+        }
+        const sx = Math.max(0, Math.round(img.crop.x * asset.width));
+        const sy = Math.max(0, Math.round(img.crop.y * asset.height));
+        const sw = Math.max(1, Math.round(img.crop.width * asset.width));
+        const sh = Math.max(1, Math.round(img.crop.height * asset.height));
         ctx.drawImage(
           asset.bitmap as unknown as CanvasImageSource,
           sx,
@@ -163,6 +203,9 @@ function drawNode2D(
           img.height,
         );
       }
+    } else if (img.backgroundColor) {
+      ctx.fillStyle = img.backgroundColor;
+      ctx.fillRect(0, 0, img.width, img.height);
     }
     if (img.stroke && img.stroke.width > 0) {
       applyStrokeStyle(ctx, img.stroke);
@@ -271,12 +314,87 @@ export async function renderDocumentPageToRaster(
   ctx.translate(-page.x, -page.y);
 
   for (const node of doc.nodes) {
-    drawNode2D(ctx, node, assets);
+    drawNode2D(ctx, node, assets, scale);
   }
 
   const format = options.format ?? 'image/png';
   return canvas.convertToBlob({
     type: format,
     quality: options.quality ?? 0.92,
+  });
+}
+
+function isDedicatedWorkerScope(): boolean {
+  if (typeof document !== 'undefined') return false;
+  if (typeof self === 'undefined') return false;
+  const g = self as unknown as {
+    postMessage?: unknown;
+    importScripts?: unknown;
+    DedicatedWorkerGlobalScope?: unknown;
+  };
+  return (
+    typeof g.postMessage === 'function' &&
+    (typeof g.DedicatedWorkerGlobalScope === 'function' || typeof g.importScripts === 'function')
+  );
+}
+
+if (isDedicatedWorkerScope()) {
+  self.addEventListener('message', async (ev: MessageEvent<RasterWorkerRequest>) => {
+    const req = ev.data;
+    if (!req || typeof req.id !== 'number') return;
+    const workerAssets = new AssetStore();
+    try {
+      for (const img of req.images) {
+        if (img.bitmap) {
+          workerAssets.registerImage({
+            id: img.id,
+            bitmap: img.bitmap,
+            mimeType: img.mimeType,
+            name: img.name,
+          });
+        } else if (img.rgba) {
+          const bmp: BitmapLike & { readonly data: Uint8Array } = {
+            width: img.width,
+            height: img.height,
+            data: img.rgba,
+          };
+          workerAssets.registerImage({
+            id: img.id,
+            bitmap: bmp,
+            mimeType: img.mimeType,
+            name: img.name,
+          });
+        }
+      }
+      for (const mask of req.masks) {
+        workerAssets.registerMask({
+          id: mask.id,
+          width: mask.width,
+          height: mask.height,
+          data: mask.data,
+        });
+      }
+      const blob = await renderDocumentPageToRaster(req.doc, workerAssets, req.options);
+      const buffer = await blob.arrayBuffer();
+      const response: RasterWorkerResponse = {
+        id: req.id,
+        ok: true,
+        buffer,
+        mimeType: blob.type || req.options.format || 'image/png',
+      };
+      (self as unknown as { postMessage(msg: unknown, transfer?: Transferable[]): void }).postMessage(
+        response,
+        [buffer],
+      );
+    } catch (err) {
+      const response: RasterWorkerResponse = {
+        id: req.id,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+      (self as unknown as { postMessage(msg: unknown): void }).postMessage(response);
+    } finally {
+      workerAssets.clear();
+    }
   });
 }

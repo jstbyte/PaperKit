@@ -43,6 +43,8 @@ type ActiveGesture =
       readonly startSnapshot: DocumentState;
       readonly initialNodes: readonly SceneNode[];
       readonly initialBounds: Rect2D;
+      lastPt: Point2D;
+      lastBounds: Rect2D;
       duplicated: boolean;
       moved: boolean;
     }
@@ -141,11 +143,24 @@ export function gesturesPlugin(
 
       ctx.track(clearStagger);
 
-      const finishGesture = (): void => {
+      const capabilityPolicy = (node: SceneNode, state?: DocumentState) =>
+        ctx.interaction.getNodeCapabilities(node, ctx.nodes, state ?? ctx.doc.state$.get());
+
+      const finishGesture = (dropPt?: Point2D, allowDrop: boolean = true): void => {
         if (!active) return;
         if (active.kind === 'marquee') {
           ctx.interaction.setMarqueeRect(null);
         } else {
+          if (allowDrop && active.kind === 'drag' && active.moved) {
+            ctx.interaction.dropNodeAt(
+              {
+                kind: 'nodes',
+                nodeIds: active.initialNodes.map((n) => n.id),
+                bounds: active.lastBounds,
+              },
+              dropPt ?? active.lastPt,
+            );
+          }
           ctx.interaction.clearDragHover();
           if (ctx.commands.has('snap.clearGuides')) {
             ctx.commands.execute('snap.clearGuides');
@@ -184,7 +199,7 @@ export function gesturesPlugin(
                 [],
                 mid,
                 ctx.viewport.zoom,
-                { allowRotate: false },
+                { allowRotate: false, allowResize: false, capabilityPolicy: (n) => capabilityPolicy(n, doc) },
                 ctx.nodes,
               );
               if (hit.kind === 'body') {
@@ -192,14 +207,17 @@ export function gesturesPlugin(
                 selected = getInteractiveSelectedNodes(ctx.doc.state$.get());
               }
             }
-            if (selected.length > 0) {
+            const pinchTargets = selected.filter(
+              (n) => capabilityPolicy(n, doc).canPinch,
+            );
+            if (pinchTargets.length > 0 && pinchTargets.length === selected.length) {
               active = {
                 kind: 'pinch',
                 startDist: Math.max(1, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y)),
                 startAngle: Math.atan2(pts[1].y - pts[0].y, pts[1].x - pts[0].x),
                 startMid: mid,
                 startSnapshot: ctx.doc.state$.get(),
-                initialNodes: selected,
+                initialNodes: pinchTargets,
                 moved: false,
               };
             }
@@ -214,7 +232,10 @@ export function gesturesPlugin(
           doc.selectedIds,
           e.canvasPt,
           ctx.viewport.zoom,
-          { allowRotate: e.pointerType === 'mouse' },
+          {
+            allowRotate: e.pointerType === 'mouse',
+            capabilityPolicy: (n) => capabilityPolicy(n, doc),
+          },
           ctx.nodes,
         );
 
@@ -239,7 +260,13 @@ export function gesturesPlugin(
         if (hit.kind === 'handle') {
           const targets = getInteractiveSelectedNodes(doc);
           const bounds = computeNodesBounds(targets);
-          if (!bounds || targets.length === 0) return;
+          if (
+            !bounds ||
+            targets.length === 0 ||
+            !targets.every((n) => capabilityPolicy(n, doc).canResize)
+          ) {
+            return;
+          }
           active = {
             kind: 'resize',
             handle: hit.handle,
@@ -255,7 +282,13 @@ export function gesturesPlugin(
         if (hit.kind === 'rotate') {
           const targets = getInteractiveSelectedNodes(doc);
           const bounds = computeNodesBounds(targets);
-          if (!bounds || targets.length === 0) return;
+          if (
+            !bounds ||
+            targets.length === 0 ||
+            !targets.every((n) => capabilityPolicy(n, doc).canRotate)
+          ) {
+            return;
+          }
           const center = {
             x: bounds.x + bounds.width / 2,
             y: bounds.y + bounds.height / 2,
@@ -286,7 +319,9 @@ export function gesturesPlugin(
         }
 
         const updatedDoc = ctx.doc.state$.get();
-        const targets = getInteractiveSelectedNodes(updatedDoc);
+        const targets = getInteractiveSelectedNodes(updatedDoc).filter(
+          (n) => capabilityPolicy(n, updatedDoc).canDrag,
+        );
         const bounds = computeNodesBounds(targets);
         if (!bounds || targets.length === 0) return;
 
@@ -296,6 +331,8 @@ export function gesturesPlugin(
           startSnapshot: updatedDoc,
           initialNodes: targets,
           initialBounds: bounds,
+          lastPt: e.canvasPt,
+          lastBounds: bounds,
           duplicated: false,
           moved: false,
         };
@@ -367,13 +404,18 @@ export function gesturesPlugin(
             doc.selectedIds,
             e.canvasPt,
             ctx.viewport.zoom,
-            { allowRotate: e.pointerType === 'mouse' },
+            {
+              allowRotate: e.pointerType === 'mouse',
+              capabilityPolicy: (n) => capabilityPolicy(n, doc),
+            },
             ctx.nodes,
           );
           if (hit.kind === 'none') {
             ctx.interaction.setCursor('default');
           } else if (hit.kind === 'body') {
-            ctx.interaction.setCursor('move');
+            const hitNode = doc.nodes.find((n) => n.id === hit.nodeId);
+            const canDrag = hitNode ? capabilityPolicy(hitNode, doc).canDrag : true;
+            ctx.interaction.setCursor(canDrag ? 'move' : 'default');
           } else if (hit.kind === 'rotate') {
             ctx.interaction.setCursor({ kind: 'rotate', corner: hit.corner });
           } else {
@@ -457,11 +499,17 @@ export function gesturesPlugin(
             },
             false,
           );
-          ctx.interaction.dragNodeMove({
+          const nextBounds: Rect2D = {
             x: active.initialBounds.x + dx,
             y: active.initialBounds.y + dy,
             width: active.initialBounds.width,
             height: active.initialBounds.height,
+          };
+          active.lastPt = e.canvasPt;
+          active.lastBounds = nextBounds;
+          ctx.interaction.dragNodeMove(nextBounds, {
+            nodeIds: active.initialNodes.map((n) => n.id),
+            canvasPt: e.canvasPt,
           });
           active.moved = true;
           return;
@@ -630,7 +678,7 @@ export function gesturesPlugin(
         }
       };
 
-      const onPointerUp = (e: PointerInputEvent): void => {
+      const onPointerEnd = (e: PointerInputEvent, allowDrop: boolean): void => {
         const activeModeId = ctx.interaction.activeMode$.get();
         if (activeModeId !== null) {
           ctx.interaction.getMode(activeModeId)?.onPointerUp?.(e);
@@ -644,7 +692,7 @@ export function gesturesPlugin(
               startStagger();
             }
             if (touchPts.size < 2) {
-              finishGesture();
+              finishGesture(e.canvasPt, false);
             }
             return;
           }
@@ -653,7 +701,11 @@ export function gesturesPlugin(
           }
         }
 
-        finishGesture();
+        finishGesture(e.canvasPt, allowDrop);
+      };
+
+      const onPointerUp = (e: PointerInputEvent): void => {
+        onPointerEnd(e, true);
       };
 
       ctx.commands.register('gestures.pointerDown', onPointerDown);
@@ -689,7 +741,7 @@ export function gesturesPlugin(
           onPointerUp(toPointerInput(ev as PointerEvent)),
         );
         ctx.onDom(options.target, 'pointercancel', (ev) =>
-          onPointerUp(toPointerInput(ev as PointerEvent)),
+          onPointerEnd(toPointerInput(ev as PointerEvent), false),
         );
       }
     },

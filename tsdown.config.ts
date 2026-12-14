@@ -29,6 +29,7 @@ export default defineConfig({
     'plugins/transform': 'src/plugins/transform.ts',
     'plugins/crop': 'src/plugins/crop.ts',
     'export/index': 'src/export/index.ts',
+    'export/export-worker': 'src/export/export-worker.ts',
   },
   format: ['esm'],
   fixedExtension: false,

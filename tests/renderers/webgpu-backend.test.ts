@@ -18,6 +18,8 @@ function createMockGpuEnvironment() {
   const createdBuffers: Array<{ size: number; usage: number; label?: string }> = [];
   const drawIndexedCalls: number[] = [];
   const drawCalls: number[] = [];
+  const renderPassDescriptors: GPURenderPassDescriptor[] = [];
+  const writeTextureCalls: Array<{ data: Uint8Array; width: number; height: number }> = [];
   let resolveLost!: (info: { reason: string; message: string }) => void;
   const lostPromise = new Promise<{ reason: string; message: string }>((r) => {
     resolveLost = r;
@@ -69,12 +71,30 @@ function createMockGpuEnvironment() {
     createBuffer: vi.fn(makeBuffer),
     createBindGroup: vi.fn(() => ({})),
     createCommandEncoder: vi.fn(() => ({
-      beginRenderPass: vi.fn(() => passEncoder),
+      beginRenderPass: vi.fn((desc: GPURenderPassDescriptor) => {
+        renderPassDescriptors.push(desc);
+        return passEncoder;
+      }),
       finish: vi.fn(() => ({})),
     })),
     queue: {
       writeBuffer: vi.fn(),
-      writeTexture: vi.fn(),
+      writeTexture: vi.fn(
+        (
+          _dst: unknown,
+          data: ArrayBufferView | ArrayBuffer,
+          _layout: unknown,
+          size: { width: number; height: number },
+        ) => {
+          const bytes =
+            data instanceof Uint8Array
+              ? new Uint8Array(data)
+              : ArrayBuffer.isView(data)
+                ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+                : new Uint8Array(data);
+          writeTextureCalls.push({ data: bytes, width: size.width, height: size.height });
+        },
+      ),
       copyExternalImageToTexture: vi.fn(),
       submit: vi.fn(),
     },
@@ -109,6 +129,8 @@ function createMockGpuEnvironment() {
     destroyedTextures,
     drawCalls,
     drawIndexedCalls,
+    renderPassDescriptors,
+    writeTextureCalls,
     triggerLost: (reason: string, message: string) => resolveLost({ reason, message }),
   };
 }
@@ -277,5 +299,194 @@ describe('WebGPUBackend', () => {
     backend.dispose();
     expect(mock.destroyedBuffers.length).toBeGreaterThan(0);
     expect(mock.destroyedTextures.length).toBeGreaterThan(0);
+  });
+
+  it('renders 8 selection handles, respects clearColor, draws text/image/evenodd overlays, feathers masks, and selects preview mipmaps', async () => {
+    const mock = createMockGpuEnvironment();
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { gpu: mock.navigatorGpu },
+      configurable: true,
+    });
+
+    const assets = new AssetStore();
+    const registry = new NodeTypeRegistry();
+    const fullData = new Uint8Array(1000 * 1000 * 4).fill(255);
+    const mipSmall = new Uint8Array(64 * 64 * 4).fill(180);
+    const imgId = assets.registerImage({
+      bitmap: { width: 1000, height: 1000, data: fullData } as unknown as ImageBitmap,
+      mipmaps: [{ width: 64, height: 64, data: mipSmall } as unknown as ImageBitmap],
+    });
+    const maskId = assets.registerMask({
+      width: 4,
+      height: 4,
+      data: new Uint8Array([
+        255, 255, 0, 0,
+        255, 255, 0, 0,
+        255, 255, 0, 0,
+        255, 255, 0, 0,
+      ]),
+    });
+
+    const imgNode = createDefaultImageNode(imgId, {
+      id: 'i-mip',
+      x: 10,
+      y: 10,
+      width: 40,
+      height: 40,
+      mask: { assetId: maskId, feather: 4, inverted: false },
+    });
+
+    const backend = createWebGPUBackend({ sampleCount: 1, clearColor: [0, 0, 0, 0] });
+    await backend.init(mock.canvas, assets, registry);
+
+    const baseFrame: RenderFrame = {
+      doc: createDefaultDocumentState({ nodes: [imgNode], selectedIds: ['i-mip'] }),
+      visibleNodes: [imgNode],
+      viewport: { zoom: 1, panX: 0, panY: 0, matrix: [1, 0, 0, 1, 0, 0], inverse: [1, 0, 0, 1, 0, 0] },
+      width: 400,
+      height: 300,
+      dpr: 1,
+      overlaysBefore: [],
+      overlaysAfter: [
+        {
+          kind: 'path',
+          space: 'canvas',
+          commands: [
+            { kind: 'M', x: 0, y: 0 },
+            { kind: 'L', x: 100, y: 0 },
+            { kind: 'L', x: 100, y: 100 },
+            { kind: 'L', x: 0, y: 100 },
+            { kind: 'Z' },
+            { kind: 'M', x: 25, y: 25 },
+            { kind: 'L', x: 25, y: 75 },
+            { kind: 'L', x: 75, y: 75 },
+            { kind: 'L', x: 75, y: 25 },
+            { kind: 'Z' },
+          ],
+          closed: true,
+          fillRule: 'evenodd',
+          fill: '#10b981',
+        },
+        {
+          kind: 'image',
+          space: 'screen',
+          rect: { x: 10, y: 10, width: 20, height: 20 },
+          bitmap: { width: 2, height: 2, data: new Uint8Array(16).fill(200) } as unknown as ImageBitmap,
+          opacity: 0.9,
+        },
+        {
+          kind: 'text',
+          space: 'screen',
+          x: 50,
+          y: 20,
+          text: '100 mm',
+          color: '#ffffff',
+          backgroundColor: '#1e293b',
+        },
+      ],
+      marqueeRect: null,
+      selectionOverlay: {
+        bounds: { x: 10, y: 10, width: 40, height: 40 },
+        rotationDeg: 0,
+        nodeIds: ['i-mip'],
+        showHandles: true,
+      },
+    };
+
+    backend.renderFrame(baseFrame);
+    const drawsWithHandles = mock.drawIndexedCalls.length;
+    const clearVal = (mock.renderPassDescriptors[0].colorAttachments as GPURenderPassColorAttachment[])[0].clearValue;
+    expect(clearVal).toEqual({ r: 0, g: 0, b: 0, a: 0 });
+
+    // Mipmap (64x64) was uploaded instead of 1000x1000 full-res bitmap
+    expect(mock.writeTextureCalls.some((c) => c.width === 64 && c.height === 64)).toBe(true);
+    expect(mock.writeTextureCalls.some((c) => c.width === 1000 && c.height === 1000)).toBe(false);
+
+    // Feathered mask upload contains intermediate values (not only 0 and 255)
+    const featheredUpload = mock.writeTextureCalls.find(
+      (c) => c.width >= 4 && c.height >= 4 && c.data.some((v, idx) => idx % 4 === 0 && v > 10 && v < 245),
+    );
+    expect(featheredUpload).toBeDefined();
+
+    // Hiding handles reduces draw calls by 16 (8 fills + 8 strokes)
+    backend.renderFrame({
+      ...baseFrame,
+      clearColor: '#ff0000',
+      selectionOverlay: {
+        ...baseFrame.selectionOverlay!,
+        showHandles: false,
+      },
+    });
+    const drawsWithoutHandles = mock.drawIndexedCalls.length - drawsWithHandles;
+    expect(drawsWithHandles - drawsWithoutHandles).toBe(16);
+    const clearVal2 = (mock.renderPassDescriptors[1].colorAttachments as GPURenderPassColorAttachment[])[0].clearValue;
+    expect(clearVal2).toEqual({ r: 1, g: 0, b: 0, a: 1 });
+
+    // 50 dynamic frames with text/image overlays allocate zero extra GPU buffers
+    const buffersAfterWarmup = mock.createdBuffers.length;
+    for (let i = 0; i < 50; i++) {
+      backend.renderFrame({
+        ...baseFrame,
+        overlaysAfter: [
+          {
+            kind: 'text',
+            space: 'screen',
+            x: 50 + i,
+            y: 20,
+            text: '100 mm',
+            color: '#ffffff',
+            backgroundColor: '#1e293b',
+          },
+        ],
+      });
+    }
+    expect(mock.createdBuffers.length).toBe(buffersAfterWarmup);
+
+    backend.dispose();
+    assets.clear();
+  });
+
+  it('caches multiple mipmap resolutions per shared CoW assetId without mid-frame destroy', async () => {
+    const mock = createMockGpuEnvironment();
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { gpu: mock.navigatorGpu },
+      configurable: true,
+    });
+
+    const assets = new AssetStore();
+    const registry = new NodeTypeRegistry();
+    const imgId = assets.registerImage({
+      bitmap: { width: 1000, height: 1000, data: new Uint8Array(1000 * 1000 * 4).fill(255) } as unknown as ImageBitmap,
+      mipmaps: [{ width: 64, height: 64, data: new Uint8Array(64 * 64 * 4).fill(128) } as unknown as ImageBitmap],
+    });
+    const smallNode = createDefaultImageNode(imgId, { id: 'small', width: 40, height: 40 });
+    const largeNode = createDefaultImageNode(imgId, { id: 'large', x: 60, width: 800, height: 800 });
+
+    const backend = createWebGPUBackend({ sampleCount: 1 });
+    await backend.init(mock.canvas, assets, registry);
+    const frame: RenderFrame = {
+      doc: createDefaultDocumentState({ nodes: [smallNode, largeNode] }),
+      visibleNodes: [smallNode, largeNode],
+      viewport: { zoom: 1, panX: 0, panY: 0, matrix: [1, 0, 0, 1, 0, 0], inverse: [1, 0, 0, 1, 0, 0] },
+      width: 1000,
+      height: 1000,
+      dpr: 1,
+      overlaysBefore: [],
+      overlaysAfter: [],
+      marqueeRect: null,
+      selectionOverlay: null,
+    };
+
+    backend.renderFrame(frame);
+    const destroyedAfterFrame1 = mock.destroyedTextures.length;
+    expect(destroyedAfterFrame1).toBe(0);
+
+    const writesAfterFrame1 = mock.writeTextureCalls.length;
+    backend.renderFrame(frame);
+    expect(mock.writeTextureCalls.length).toBe(writesAfterFrame1);
+    expect(mock.destroyedTextures.length).toBe(0);
+
+    backend.dispose();
+    assets.clear();
   });
 });

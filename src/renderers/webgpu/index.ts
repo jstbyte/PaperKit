@@ -12,8 +12,14 @@ import {
   type SceneNode,
   type ShapeNode,
 } from '../../core/document/types.ts';
+import type { BitmapLike } from '../../core/assets/types.ts';
 import { extractColorAdjustParams } from '../../core/render/lut.ts';
+import {
+  rasterizeTextOverlay,
+  resolveClearColorRgba,
+} from '../../core/render/overlay-raster.ts';
 import type {
+  ClearColorInput,
   OverlayPrimitive,
   RenderBackend,
   RenderFrame,
@@ -44,6 +50,7 @@ import {
 export interface WebGPUBackendOptions {
   readonly sampleCount?: 1 | 4;
   readonly powerPreference?: GPUPowerPreference;
+  readonly clearColor?: ClearColorInput;
 }
 
 const BUF_COPY_DST = typeof GPUBufferUsage !== 'undefined' ? GPUBufferUsage.COPY_DST : 0x0008;
@@ -447,7 +454,8 @@ export class WebGPUBackend implements RenderBackend {
     const pushImageQuad = (opts: {
       readonly worldMat: Mat2D;
       readonly rect: Rect2D;
-      readonly assetId: AssetId;
+      readonly assetId?: AssetId;
+      readonly bitmap?: BitmapLike;
       readonly crop: CropRect;
       readonly mask: MaskConfig | null;
       readonly filters: readonly FilterEffect[];
@@ -455,15 +463,34 @@ export class WebGPUBackend implements RenderBackend {
       readonly homography: HomographyMatrix | null;
       readonly opacity: number;
       readonly blendMode: BlendMode;
+      readonly previewScale?: number;
     }): void => {
-      const texBindGroup = this.textures!.getImageBindGroup(
-        this.pipelines!.imageTexBindGroupLayout,
-        this.pipelines!.sampler,
-        this.assets!,
-        opts.assetId,
-        opts.mask?.assetId ?? null,
-        opts.filters,
-      );
+      const scale = opts.previewScale ?? frame.viewport.zoom * frame.dpr;
+      const targetW =
+        (Math.abs(opts.rect.width) * scale) / Math.max(0.05, Math.abs(opts.crop.width));
+      const targetH =
+        (Math.abs(opts.rect.height) * scale) / Math.max(0.05, Math.abs(opts.crop.height));
+
+      const texBindGroup = opts.bitmap
+        ? this.textures!.getBitmapBindGroup(
+            this.pipelines!.imageTexBindGroupLayout,
+            this.pipelines!.sampler,
+            opts.bitmap,
+          )
+        : opts.assetId
+          ? this.textures!.getImageBindGroup(
+              this.pipelines!.imageTexBindGroupLayout,
+              this.pipelines!.sampler,
+              this.assets!,
+              opts.assetId,
+              opts.mask,
+              opts.filters,
+              targetW,
+              targetH,
+              opts.rect.width,
+              opts.rect.height,
+            )
+          : null;
       if (!texBindGroup) return;
 
       const quadMat = multiplyMat2D(opts.worldMat, [
@@ -523,7 +550,11 @@ export class WebGPUBackend implements RenderBackend {
 
     const enqueueOverlay = (ov: OverlayPrimitive): void => {
       const baseMat = ov.space === 'canvas' ? screenMat : screenSpaceMat;
-      const strokeW = ov.strokeWidth ?? 1 / (ov.space === 'canvas' ? frame.viewport.zoom : 1);
+      const defaultStrokeW = 1 / (ov.space === 'canvas' ? frame.viewport.zoom : 1);
+      const strokeW =
+        'strokeWidth' in ov && ov.strokeWidth !== undefined
+          ? ov.strokeWidth
+          : defaultStrokeW;
 
       if (ov.kind === 'rect') {
         const { x, y, width, height } = ov.rect;
@@ -618,9 +649,75 @@ export class WebGPUBackend implements RenderBackend {
         return;
       }
 
+      if (ov.kind === 'image') {
+        const { x, y, width, height } = ov.rect;
+        const imgMat =
+          ov.rotationDeg && ov.rotationDeg !== 0
+            ? multiplyMat2D(
+                baseMat,
+                composeNodeMatrix({
+                  x,
+                  y,
+                  width,
+                  height,
+                  rotationDeg: ov.rotationDeg,
+                  flipX: false,
+                  flipY: false,
+                }),
+              )
+            : multiplyMat2D(baseMat, [1, 0, 0, 1, x, y]);
+        pushImageQuad({
+          worldMat: imgMat,
+          rect: { x: 0, y: 0, width, height },
+          assetId: ov.assetId,
+          bitmap: ov.bitmap,
+          crop: { x: 0, y: 0, width: 1, height: 1 },
+          mask: null,
+          filters: [],
+          backgroundColor: null,
+          homography: null,
+          opacity: ov.opacity ?? 1,
+          blendMode: 'normal',
+          previewScale: ov.space === 'canvas' ? frame.viewport.zoom * frame.dpr : frame.dpr,
+        });
+        return;
+      }
+
+      if (ov.kind === 'text') {
+        const scale = ov.space === 'canvas' ? frame.viewport.zoom * frame.dpr : frame.dpr;
+        const raster = rasterizeTextOverlay(ov, scale);
+        if (!raster) return;
+        const textMat = multiplyMat2D(baseMat, [1, 0, 0, 1, ov.x, ov.y]);
+        pushImageQuad({
+          worldMat: textMat,
+          rect: {
+            x: raster.offsetX,
+            y: raster.offsetY,
+            width: raster.logicalWidth,
+            height: raster.logicalHeight,
+          },
+          bitmap: raster.bitmap,
+          crop: { x: 0, y: 0, width: 1, height: 1 },
+          mask: null,
+          filters: [],
+          backgroundColor: null,
+          homography: null,
+          opacity: ov.opacity ?? 1,
+          blendMode: 'normal',
+          previewScale: scale,
+        });
+        return;
+      }
+
       const contours = flattenPathContours(ov.commands, 0.5).map((c) => c.points);
       if (ov.fill) {
-        pushTransientSolid(baseMat, tessellateFill(contours, 'nonzero'), ov.fill, 1, 'normal');
+        pushTransientSolid(
+          baseMat,
+          tessellateFill(contours, ov.fillRule ?? 'nonzero'),
+          ov.fill,
+          1,
+          'normal',
+        );
       }
       if (ov.stroke) {
         pushTransientSolid(
@@ -824,6 +921,38 @@ export class WebGPUBackend implements RenderBackend {
         1,
         'normal',
       );
+
+      if (sel.showHandles !== false) {
+        const handleSize = 8 / Math.max(0.01, frame.viewport.zoom);
+        const half = handleSize / 2;
+        const handleMesh = this.getCachedRectStrokeMesh(handleSize, handleSize, strokeW);
+        const handles: readonly { x: number; y: number }[] = [
+          { x: 0, y: 0 },
+          { x: width / 2, y: 0 },
+          { x: width, y: 0 },
+          { x: width, y: height / 2 },
+          { x: width, y: height },
+          { x: width / 2, y: height },
+          { x: 0, y: height },
+          { x: 0, y: height / 2 },
+        ];
+        for (const h of handles) {
+          const hx = h.x - half;
+          const hy = h.y - half;
+          pushUnitQuadFill(
+            multiplyMat2D(boxMat, [handleSize, 0, 0, handleSize, hx, hy]),
+            '#ffffff',
+            1,
+          );
+          pushPersistentSolid(
+            multiplyMat2D(boxMat, [1, 0, 0, 1, hx, hy]),
+            handleMesh,
+            '#2563eb',
+            1,
+            'normal',
+          );
+        }
+      }
     }
 
     if (slot > 0 && this.uniformBuffer) {
@@ -839,6 +968,10 @@ export class WebGPUBackend implements RenderBackend {
     const transient = this.vectors.flushTransientBuffers();
     const swapView = this.ctxState.context.getCurrentTexture().createView();
     const msaaView = this.ensureMsaaTexture(pixelW, pixelH);
+    const [cr, cg, cb, ca] = resolveClearColorRgba(
+      frame.clearColor !== undefined ? frame.clearColor : this.options.clearColor,
+    );
+    const clearValue: GPUColorDict = { r: cr, g: cg, b: cb, a: ca };
 
     const colorAttachment: GPURenderPassColorAttachment = msaaView
       ? {
@@ -846,13 +979,13 @@ export class WebGPUBackend implements RenderBackend {
           resolveTarget: swapView,
           loadOp: 'clear',
           storeOp: 'discard',
-          clearValue: { r: 0.94, g: 0.95, b: 0.96, a: 1 },
+          clearValue,
         }
       : {
           view: swapView,
           loadOp: 'clear',
           storeOp: 'store',
-          clearValue: { r: 0.94, g: 0.95, b: 0.96, a: 1 },
+          clearValue,
         };
 
     const encoder = this.ctxState.device.createCommandEncoder();

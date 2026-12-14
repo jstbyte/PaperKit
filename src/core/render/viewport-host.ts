@@ -45,15 +45,23 @@ export function cullVisibleNodes(
   return out;
 }
 
-function buildSelectionOverlay(doc: DocumentState): SelectionOverlayState | null {
+function buildSelectionOverlay(
+  doc: DocumentState,
+  registry: NodeTypeRegistry,
+  interaction: InteractionHost,
+): SelectionOverlayState | null {
   const selected = getInteractiveSelectedNodes(doc);
   if (selected.length === 0) return null;
+  const showHandles = selected.every(
+    (n) => interaction.getNodeCapabilities(n, registry, doc).canResize,
+  );
   if (selected.length === 1) {
     const n = selected[0];
     return {
       bounds: { x: n.x, y: n.y, width: n.width, height: n.height },
       rotationDeg: n.rotationDeg,
       nodeIds: [n.id],
+      showHandles,
     };
   }
   const union = computeNodesBounds(selected);
@@ -62,6 +70,7 @@ function buildSelectionOverlay(doc: DocumentState): SelectionOverlayState | null
     bounds: union,
     rotationDeg: 0,
     nodeIds: selected.map((n) => n.id),
+    showHandles,
   };
 }
 
@@ -196,7 +205,7 @@ export class ViewportHost {
       overlaysBefore,
       overlaysAfter,
       marqueeRect: this.interaction.marqueeRect$.get(),
-      selectionOverlay: buildSelectionOverlay(doc),
+      selectionOverlay: buildSelectionOverlay(doc, this.registry, this.interaction),
     };
 
     this.backend.renderFrame(frame);

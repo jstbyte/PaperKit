@@ -79,7 +79,7 @@ Packs selected or page nodes onto shelves via `packRects` without overlap.
 ---
 
 ## `gesturesPlugin(options?)` (`paperkit/plugins/gestures`)
-Generalized pointer & touch gesture engine supporting marquee selection, drag (`Shift` axis lock, `Alt` duplicate-drag, `SnapProvider`), edge/corner resize (preserving `flipX`/`flipY` and group child scaling), mouse outer-corner rotation, 2-finger pinch/rotate with `500ms` stagger protection, and live `interaction.cursor$` hints.
+Generalized pointer & touch gesture engine supporting marquee selection, drag (`Shift` axis lock, `Alt` duplicate-drag, `SnapProvider`, priority-ordered `DropTarget` move/leave/`dropNodeAt` dispatch), edge/corner resize (preserving `flipX`/`flipY` and group child scaling), mouse outer-corner rotation, 2-finger pinch/rotate with `500ms` stagger protection, per-node capability enforcement (`canDrag`/`canResize`/`canRotate`/`canPinch`), and live `interaction.cursor$` hints.
 
 - **Options:** `{ target?: EventTarget; staggerMs?: number }`
 - **Commands (for headless / custom event piping):**
@@ -128,7 +128,7 @@ Property mutation and page/DPI commands.
 ---
 
 ## `cropPlugin()` (`paperkit/plugins/crop`)
-Non-destructive image cropping and perspective homography warping.
+Non-destructive image cropping (preserving out-of-bounds `CropRect` offsets) and perspective homography warping.
 
 - **Commands:**
   - `'edit.setCrop'(nodeId: string, crop: CropRect): void`

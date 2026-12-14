@@ -16,6 +16,43 @@ export type {
   RegisterMaskInput,
 } from './types.ts';
 
+/**
+ * Select the smallest mipmap (or full-resolution `asset.bitmap`) whose dimensions
+ * satisfy `targetWidthPx` x `targetHeightPx` for memory-bounded preview rendering.
+ */
+export function selectPreviewBitmap(
+  asset: ImageAsset,
+  targetWidthPx: number,
+  targetHeightPx: number,
+): BitmapLike {
+  if (!asset.mipmaps || asset.mipmaps.length === 0) {
+    return asset.bitmap;
+  }
+  const reqW = Math.max(1, Math.ceil(targetWidthPx));
+  const reqH = Math.max(1, Math.ceil(targetHeightPx));
+
+  const candidates: BitmapLike[] = [asset.bitmap, ...asset.mipmaps];
+  let bestSufficient: BitmapLike | null = null;
+  let bestSufficientArea = Number.POSITIVE_INFINITY;
+  let largestFallback = asset.bitmap;
+  let largestArea = asset.bitmap.width * asset.bitmap.height;
+
+  for (const bmp of candidates) {
+    if (bmp.width <= 0 || bmp.height <= 0) continue;
+    const area = bmp.width * bmp.height;
+    if (area > largestArea) {
+      largestArea = area;
+      largestFallback = bmp;
+    }
+    if (bmp.width >= reqW && bmp.height >= reqH && area < bestSufficientArea) {
+      bestSufficientArea = area;
+      bestSufficient = bmp;
+    }
+  }
+
+  return bestSufficient ?? largestFallback;
+}
+
 interface StoredAsset {
   asset: ImageAsset | MaskAsset;
   refCount: number;

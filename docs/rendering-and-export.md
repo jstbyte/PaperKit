@@ -38,9 +38,10 @@ Normal `backend.dispose()` calls do **not** trigger `onDeviceLost`.
 
 ### Rendering Architecture Highlights
 
-- **Vector parity:** `PathNode`, `ShapeNode`, and overlays use `tessellateFill` / `tessellateStroke` (`WeakMap`-cached in `getCachedNodeMesh`) so WebGPU (4x MSAA) and WebGL2 render identical triangle geometry.
-- **Zero-leak transient staging:** Dynamic overlays (`surfacePlugin`, `snapPlugin`, `penPlugin`, `shapesPlugin`, marquee, selection boxes) stream through reusable transient vertex/index buffers without allocating new `GPUBuffer` or `WebGLBuffer` handles per frame.
-- **Image pipeline:** Both backends support `256x1` RGBA8 filter LUTs (`curves` + `color`), saturation grading, normalized `crop`, projective `homography`, alpha `mask` (`inverted`), `backgroundColor`, and hardware blend modes (`normal`, `multiply`, `screen`; `overlay` falls back to `normal` in v1 hardware passes).
+- **Vector parity:** `PathNode`, `ShapeNode`, and overlays use `tessellateFill` / `tessellateStroke` (`WeakMap`-cached in `getCachedNodeMesh`) so WebGPU (4x MSAA) and WebGL2 render identical triangle geometry, including 8 selection resize handles (controlled via `SelectionOverlayState.showHandles`) and `'path'` `fillRule` (`'nonzero' | 'evenodd'`).
+- **Clear color & overlays:** Both backends accept `clearColor` (`ClearColorInput`, including transparent `[0, 0, 0, 0]` or per-frame `frame.clearColor`) and render declarative `'rect'`, `'line'`, `'polyline'`, `'path'`, `'circle'`, `'image'` (`assetId` or inline `bitmap`), and `'text'` (`OverlayPrimitive`) items across `'canvas'` and `'screen'` spaces.
+- **Zero-leak transient staging:** Dynamic overlays (`surfacePlugin`, `snapPlugin`, `penPlugin`, `shapesPlugin`, marquee, selection boxes) stream through reusable transient vertex/index buffers and bounded LRU bitmap/feathered-mask caches without allocating new `GPUBuffer` or `WebGLBuffer` handles per frame.
+- **Image pipeline:** Both backends support `selectPreviewBitmap` mipmap selection (`ImageAsset.mipmaps`), `256x1` RGBA8 filter LUTs (`curves` + `color`), saturation grading, normalized `crop` (including out-of-bounds padding), projective `homography`, Gaussian-feathered alpha `mask` (`feather`, `inverted`), `backgroundColor`, and hardware blend modes (`normal`, `multiply`, `screen`; `overlay` falls back to `normal` in v1 hardware passes).
 
 ---
 
@@ -62,7 +63,7 @@ const importedDoc = await importDocumentPdf(pdfBytes, freshAssets);
 Requires optional peer dependency `pdf-lib`:
 - Creates one PDF page per `PageSurface` in `'paged'` mode (or one union-bounds page in `'infinite'` mode) sized in exact typographic points via `pxToPt(px, doc.dpi)`.
 - Emits native PDF vector operators (`m`, `l`, `c`, `h`, `f`/`S`/`B`) for `PathNode`, `ShapeNode`, and `CustomNode.computeLocalPath` — vectors are never rasterized.
-- Embeds `ImageNode`s losslessly by default (`imageFormat: 'png'`) using `CompressionStream('deflate')` + PDF `FlateDecode` (`imageFormat: 'jpeg'` is strictly opt-in for non-print previews when `OffscreenCanvas` is present), and deduplicates identical rendered instances across the PDF.
+- Embeds `ImageNode`s losslessly by default (`imageFormat: 'png'`) using `CompressionStream('deflate')` + PDF `FlateDecode` (`imageFormat: 'jpeg'` is strictly opt-in for non-print previews when `OffscreenCanvas` is present), applies out-of-bounds `crop` padding, projective `homography`, LUT filters, and feathered `mask`s (`renderImageNodeToRgba`), and deduplicates identical rendered instances across the PDF.
 - When `embedMetadata: true`, attaches `paperkit-document.json`, `paperkit-assets-manifest.json`, and lossless PNG/binary original CoW assets inside the PDF so `importDocumentPdf` can reconstruct all layers, crops, LUT filters, masks, homographies, Bezier paths, groups, pages, and DPI with zero loss (plain external PDFs without metadata fall back to `PageSurface` reconstruction at `options.dpi`, or reject when `{ requireMetadata: true }`).
 
 ---
@@ -76,10 +77,11 @@ const pngBlob = await exportDocumentRaster(engine.doc.state$.get(), engine.asset
   pageId: 'page-1',
   format: 'image/png',
   scale: 1,
+  useWorker: true, // default: dispatches to Web Worker + OffscreenCanvas when available
 });
 ```
 
-Renders onto an `OffscreenCanvas` (compatible with Web Workers via `paperkit/export`'s `renderDocumentPageToRaster`) and encodes directly to a `Blob` (`image/png` or `image/jpeg`) with zero `canvas.toDataURL`.
+Executes in a dedicated Web Worker (`export-worker`) with cloned/copied assets when `Worker` and `OffscreenCanvas` are available (falling back cleanly to synchronous `renderDocumentPageToRaster` otherwise), applying full-DPI vector rendering plus `homography`, out-of-bounds `crop` padding, LUT filters, and feathered `mask`s (`renderImageNodeToRgba`), and encodes directly to a `Blob` (`image/png` or `image/jpeg`) with zero `canvas.toDataURL`.
 
 ---
 

@@ -5,11 +5,12 @@ import {
   createDefaultPageSurface,
   createDefaultPathNode,
   createDefaultShapeNode,
+  type CustomNode,
   type ImageNode,
   type PathNode,
   type ShapeNode,
 } from '../../src/core/document/types.ts';
-import type { PointerInputEvent } from '../../src/core/input/interaction-host.ts';
+import type { DropTarget, NodeDropPayload, PointerInputEvent } from '../../src/core/input/interaction-host.ts';
 import {
   cropPlugin,
   gesturesPlugin,
@@ -143,6 +144,126 @@ describe('gesturesPlugin', () => {
     vi.useRealTimers();
     engine.dispose();
   });
+
+  it('dispatches dropNodeAt on drag completion and respects per-node transform capability policies', () => {
+    const engine = createPaperEngine([gesturesPlugin()]);
+    interface FixedBox extends CustomNode {
+      readonly kind: 'fixed-box';
+    }
+    engine.nodes.register<FixedBox>({
+      kind: 'fixed-box',
+      getCapabilities: () => ({
+        canDrag: true,
+        canResize: false,
+        canRotate: false,
+        canPinch: false,
+      }),
+    });
+
+    const fixed: FixedBox = {
+      id: 'fb-1',
+      kind: 'fixed-box',
+      name: 'Fixed',
+      visible: true,
+      locked: false,
+      x: 20,
+      y: 20,
+      width: 80,
+      height: 80,
+      rotationDeg: 0,
+      flipX: false,
+      flipY: false,
+      opacity: 1,
+      blendMode: 'normal',
+      stroke: null,
+      data: {},
+    };
+    engine.doc.addNodes([fixed], false);
+
+    const moves: Array<{ nodeIds: readonly string[]; x: number; y: number }> = [];
+    const drops: Array<{ payload: NodeDropPayload; x: number; y: number }> = [];
+    let leaves = 0;
+
+    const target: DropTarget = {
+      id: 'zone',
+      hitTest: (pt) => pt.x >= 100 && pt.x <= 300 && pt.y >= 100 && pt.y <= 300,
+      onDragMove: (_bounds, info) => {
+        if (info) moves.push({ nodeIds: info.nodeIds, x: info.canvasPt.x, y: info.canvasPt.y });
+      },
+      onDragLeave: () => {
+        leaves += 1;
+      },
+      handleDrop: (payload, pt) => {
+        drops.push({ payload: payload as NodeDropPayload, x: pt.x, y: pt.y });
+        return true;
+      },
+    };
+    engine.interaction.registerDropTarget(target);
+
+    // Drag works and dispatches dropNodeAt on pointerUp using pointerUp canvasPt
+    engine.commands.execute('gestures.pointerDown', makePointer(50, 50));
+    engine.commands.execute('gestures.pointerMove', makePointer(160, 140));
+    engine.commands.execute('gestures.pointerUp', makePointer(165, 145, { buttons: 0 }));
+
+    expect(moves.length).toBeGreaterThan(0);
+    expect(moves[0].nodeIds).toEqual(['fb-1']);
+    expect(drops).toHaveLength(1);
+    expect(drops[0].payload.kind).toBe('nodes');
+    expect(drops[0].payload.nodeIds).toEqual(['fb-1']);
+    expect(drops[0].x).toBe(165);
+    expect(drops[0].y).toBe(145);
+    expect(leaves).toBeGreaterThanOrEqual(1);
+
+    // Resize handle attempt on fixed-box must NOT resize it (drags or leaves size 80x80)
+    const afterDrag = engine.doc.state$.get().nodes[0];
+    engine.doc.setSelection(['fb-1']);
+    engine.commands.execute(
+      'gestures.pointerDown',
+      makePointer(afterDrag.x + afterDrag.width, afterDrag.y + afterDrag.height),
+    );
+    engine.commands.execute(
+      'gestures.pointerMove',
+      makePointer(afterDrag.x + afterDrag.width + 40, afterDrag.y + afterDrag.height + 40),
+    );
+    engine.commands.execute(
+      'gestures.pointerUp',
+      makePointer(afterDrag.x + afterDrag.width + 40, afterDrag.y + afterDrag.height + 40, {
+        buttons: 0,
+      }),
+    );
+    const afterHandleAttempt = engine.doc.state$.get().nodes[0];
+    expect(afterHandleAttempt.width).toBe(80);
+    expect(afterHandleAttempt.height).toBe(80);
+
+    // 2-finger pinch on fixed-box must NOT scale or rotate it
+    const cx = afterHandleAttempt.x + 40;
+    const cy = afterHandleAttempt.y + 40;
+    engine.commands.execute(
+      'gestures.pointerDown',
+      makePointer(cx - 10, cy, { pointerId: 20, pointerType: 'touch' }),
+    );
+    engine.commands.execute(
+      'gestures.pointerDown',
+      makePointer(cx + 10, cy, { pointerId: 21, pointerType: 'touch' }),
+    );
+    engine.commands.execute(
+      'gestures.pointerMove',
+      makePointer(cx + 50, cy + 20, { pointerId: 21, pointerType: 'touch' }),
+    );
+    engine.commands.execute(
+      'gestures.pointerUp',
+      makePointer(cx + 50, cy + 20, { pointerId: 21, pointerType: 'touch', buttons: 0 }),
+    );
+    engine.commands.execute(
+      'gestures.pointerUp',
+      makePointer(cx - 10, cy, { pointerId: 20, pointerType: 'touch', buttons: 0 }),
+    );
+    const afterPinchAttempt = engine.doc.state$.get().nodes[0];
+    expect(afterPinchAttempt.width).toBe(80);
+    expect(afterPinchAttempt.rotationDeg).toBe(0);
+
+    engine.dispose();
+  });
 });
 
 describe('penPlugin', () => {
@@ -257,6 +378,11 @@ describe('shapesPlugin, transformPlugin, and cropPlugin', () => {
     const warped = engine.doc.state$.get().nodes.find((n) => n.id === 'img-1') as ImageNode;
     expect(warped.crop).toEqual({ x: 0.1, y: 0.2, width: 0.5, height: 0.5 });
     expect(warped.homography).toHaveLength(9);
+
+    // Out-of-bounds crop (extending beyond [0..1]) must be preserved rather than clamped to [0..1]
+    engine.commands.execute('edit.setCrop', 'img-1', { x: -0.25, y: -0.1, width: 1.5, height: 1.25 });
+    const oob = engine.doc.state$.get().nodes.find((n) => n.id === 'img-1') as ImageNode;
+    expect(oob.crop).toEqual({ x: -0.25, y: -0.1, width: 1.5, height: 1.25 });
 
     engine.dispose();
   });
