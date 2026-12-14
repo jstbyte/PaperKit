@@ -20,6 +20,53 @@ fn fs_main() -> @location(0) vec4<f32> {
 }
 `;
 
+/** WGSL shader for 2D linear and radial gradient vector fills using a `256x1` premultiplied RGBA8 ramp. */
+export const GRADIENT_WGSL = /* wgsl */ `
+struct GradientUniforms {
+  mvp: mat4x4<f32>,
+  gradVec: vec4<f32>,
+  params: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: GradientUniforms;
+@group(1) @binding(0) var u_sampler: sampler;
+@group(1) @binding(1) var u_ramp: texture_2d<f32>;
+
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) localPos: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@location(0) pos: vec2<f32>) -> VsOut {
+  var out: VsOut;
+  out.pos = u.mvp * vec4<f32>(pos, 0.0, 1.0);
+  out.localPos = pos;
+  return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+  var t: f32 = 0.0;
+  if (u.params.x < 0.5) {
+    let d = u.gradVec.zw - u.gradVec.xy;
+    let lenSq = dot(d, d);
+    if (lenSq > 1e-8) {
+      t = clamp(dot(in.localPos - u.gradVec.xy, d) / lenSq, 0.0, 1.0);
+    }
+  } else {
+    let r = u.gradVec.z;
+    if (r > 1e-6) {
+      t = clamp(length(in.localPos - u.gradVec.xy) / r, 0.0, 1.0);
+    } else {
+      t = 1.0;
+    }
+  }
+  let c = textureSample(u_ramp, u_sampler, vec2<f32>((t * 255.0 + 0.5) / 256.0, 0.5));
+  return c * u.params.y;
+}
+`;
+
 /** WGSL shader for textured `ImageNode` quads with crop, homography, LUT, mask, and saturation. */
 export const IMAGE_WGSL = /* wgsl */ `
 struct ImageUniforms {
@@ -122,7 +169,9 @@ export function blendStateForMode(mode: BlendMode): GPUBlendState {
 export interface WebGPUPipelineBundle {
   readonly uniformBindGroupLayout: GPUBindGroupLayout;
   readonly imageTexBindGroupLayout: GPUBindGroupLayout;
+  readonly gradientTexBindGroupLayout: GPUBindGroupLayout;
   readonly solidPipelines: Readonly<Record<BlendMode, GPURenderPipeline>>;
+  readonly gradientPipelines: Readonly<Record<BlendMode, GPURenderPipeline>>;
   readonly imagePipelines: Readonly<Record<BlendMode, GPURenderPipeline>>;
   readonly sampler: GPUSampler;
 }
@@ -155,11 +204,22 @@ export function createWebGPUPipelines(
     ],
   });
 
+  const gradientTexBindGroupLayout = device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: STAGE_FRAGMENT, sampler: { type: 'filtering' } },
+      { binding: 1, visibility: STAGE_FRAGMENT, texture: { sampleType: 'float' } },
+    ],
+  });
+
   const solidModule = device.createShaderModule({ code: SOLID_WGSL });
+  const gradientModule = device.createShaderModule({ code: GRADIENT_WGSL });
   const imageModule = device.createShaderModule({ code: IMAGE_WGSL });
 
   const solidLayout = device.createPipelineLayout({
     bindGroupLayouts: [uniformBindGroupLayout],
+  });
+  const gradientLayout = device.createPipelineLayout({
+    bindGroupLayouts: [uniformBindGroupLayout, gradientTexBindGroupLayout],
   });
   const imageLayout = device.createPipelineLayout({
     bindGroupLayouts: [uniformBindGroupLayout, imageTexBindGroupLayout],
@@ -172,6 +232,7 @@ export function createWebGPUPipelines(
 
   const modes: readonly BlendMode[] = ['normal', 'multiply', 'screen', 'overlay'];
   const solidPipelines = {} as Record<BlendMode, GPURenderPipeline>;
+  const gradientPipelines = {} as Record<BlendMode, GPURenderPipeline>;
   const imagePipelines = {} as Record<BlendMode, GPURenderPipeline>;
 
   for (const mode of modes) {
@@ -181,6 +242,18 @@ export function createWebGPUPipelines(
       vertex: { module: solidModule, entryPoint: 'vs_main', buffers: [vertexBufferLayout] },
       fragment: {
         module: solidModule,
+        entryPoint: 'fs_main',
+        targets: [{ format, blend }],
+      },
+      primitive: { topology: 'triangle-list' },
+      multisample: { count: sampleCount },
+    });
+
+    gradientPipelines[mode] = device.createRenderPipeline({
+      layout: gradientLayout,
+      vertex: { module: gradientModule, entryPoint: 'vs_main', buffers: [vertexBufferLayout] },
+      fragment: {
+        module: gradientModule,
         entryPoint: 'fs_main',
         targets: [{ format, blend }],
       },
@@ -211,7 +284,9 @@ export function createWebGPUPipelines(
   return {
     uniformBindGroupLayout,
     imageTexBindGroupLayout,
+    gradientTexBindGroupLayout,
     solidPipelines,
+    gradientPipelines,
     imagePipelines,
     sampler,
   };

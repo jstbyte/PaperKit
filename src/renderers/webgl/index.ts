@@ -6,13 +6,19 @@ import {
   type BlendMode,
   type CropRect,
   type FilterEffect,
+  type GradientStop,
   type GroupNode,
   type ImageNode,
   type MaskConfig,
+  type Paint,
   type PathNode,
   type SceneNode,
   type ShapeNode,
 } from '../../core/document/types.ts';
+import {
+  buildGradientRampRgba,
+  serializeGradientStopsKey,
+} from '../../core/render/gradient.ts';
 import {
   buildFilterLut,
   extractColorAdjustParams,
@@ -189,6 +195,7 @@ export class WebGLBackend implements RenderBackend {
   private lutTextures = new WeakMap<readonly FilterEffect[], WebGLTexture>();
   private readonly trackedLuts: WebGLTexture[] = [];
   private inlineBitmaps = new Map<BitmapLike, WebGLTexture>();
+  private readonly gradientTextures = new Map<string, WebGLTexture>();
   private totalImageBytes = 0;
   private frameSeq = 0;
 
@@ -502,6 +509,27 @@ export class WebGLBackend implements RenderBackend {
     return tex;
   }
 
+  private getGradientTexture(stops: readonly GradientStop[]): WebGLTexture {
+    const key = serializeGradientStopsKey(stops);
+    const cached = this.gradientTextures.get(key);
+    if (cached) {
+      this.gradientTextures.delete(key);
+      this.gradientTextures.set(key, cached);
+      return cached;
+    }
+    if (this.gradientTextures.size >= 256) {
+      const oldest = this.gradientTextures.keys().next().value;
+      if (oldest !== undefined) {
+        const oldTex = this.gradientTextures.get(oldest);
+        if (oldTex) this.ctxState?.gl.deleteTexture(oldTex);
+        this.gradientTextures.delete(oldest);
+      }
+    }
+    const tex = this.createRgbaTexture(256, 1, buildGradientRampRgba(stops, 1));
+    this.gradientTextures.set(key, tex);
+    return tex;
+  }
+
   renderFrame(frame: RenderFrame): void {
     if (
       this.disposed ||
@@ -598,6 +626,126 @@ export class WebGLBackend implements RenderBackend {
         this.transientIbo,
         mesh.indices.length,
         colorStr,
+        opacity,
+        blendMode,
+      );
+    };
+
+    const drawGradientBuffers = (
+      mat: Mat2D,
+      vbo: WebGLBuffer,
+      ibo: WebGLBuffer,
+      indexCount: number,
+      paint: Exclude<Paint, { kind: 'solid' }>,
+      boxWidth: number,
+      boxHeight: number,
+      opacity: number,
+      blendMode: BlendMode,
+    ): void => {
+      const effOpacity = Math.min(1, Math.max(0, opacity * (paint.opacity ?? 1)));
+      if (paint.stops.length === 0 || effOpacity <= 0) return;
+      const prog = this.programs!.gradient;
+      applyWebGLBlendMode(gl, blendMode);
+      gl.useProgram(prog.program);
+      makeMat4FromMat2D(this.mvpScratch, mat, pixelW, pixelH);
+      gl.uniformMatrix4fv(prog.uMvp, false, this.mvpScratch);
+      if (paint.kind === 'linear-gradient') {
+        gl.uniform4f(
+          prog.uGradVec,
+          paint.x0 * boxWidth,
+          paint.y0 * boxHeight,
+          paint.x1 * boxWidth,
+          paint.y1 * boxHeight,
+        );
+        gl.uniform4f(prog.uGradParams, 0, effOpacity, 0, 0);
+      } else {
+        gl.uniform4f(
+          prog.uGradVec,
+          paint.cx * boxWidth,
+          paint.cy * boxHeight,
+          Math.max(0, paint.r) * Math.max(boxWidth, boxHeight),
+          0,
+        );
+        gl.uniform4f(prog.uGradParams, 1, effOpacity, 0, 0);
+      }
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.getGradientTexture(paint.stops));
+      gl.uniform1i(prog.uRamp, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      gl.enableVertexAttribArray(prog.aPos);
+      gl.vertexAttribPointer(prog.aPos, 2, gl.FLOAT, false, 8, 0);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+      gl.drawElements(gl.TRIANGLES, indexCount, gl.UNSIGNED_INT, 0);
+    };
+
+    const drawPersistentPaint = (
+      mat: Mat2D,
+      mesh: TessellatedMesh,
+      paint: Paint,
+      boxWidth: number,
+      boxHeight: number,
+      opacity: number,
+      blendMode: BlendMode,
+    ): void => {
+      if (paint.kind === 'solid') {
+        drawPersistentSolid(
+          mat,
+          mesh,
+          paint.color,
+          opacity * (paint.opacity ?? 1),
+          blendMode,
+        );
+        return;
+      }
+      const bufs = this.getMeshBuffers(mesh);
+      if (!bufs) return;
+      drawGradientBuffers(
+        mat,
+        bufs.vbo,
+        bufs.ibo,
+        bufs.indexCount,
+        paint,
+        boxWidth,
+        boxHeight,
+        opacity,
+        blendMode,
+      );
+    };
+
+    const drawTransientPaint = (
+      mat: Mat2D,
+      mesh: TessellatedMesh,
+      paint: Paint,
+      boxWidth: number,
+      boxHeight: number,
+      opacity: number,
+      blendMode: BlendMode,
+    ): void => {
+      if (paint.kind === 'solid') {
+        drawTransientSolid(
+          mat,
+          mesh,
+          paint.color,
+          opacity * (paint.opacity ?? 1),
+          blendMode,
+        );
+        return;
+      }
+      if (mesh.indices.length === 0 || mesh.vertices.length === 0) return;
+      if (!this.transientVbo || !this.transientIbo) return;
+      if (paint.stops.length === 0 || opacity <= 0) return;
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.transientVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, mesh.vertices, gl.DYNAMIC_DRAW);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.transientIbo);
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.indices, gl.DYNAMIC_DRAW);
+      drawGradientBuffers(
+        mat,
+        this.transientVbo,
+        this.transientIbo,
+        mesh.indices.length,
+        paint,
+        boxWidth,
+        boxHeight,
         opacity,
         blendMode,
       );
@@ -949,11 +1097,13 @@ export class WebGLBackend implements RenderBackend {
         const vectorNode = node as PathNode | ShapeNode;
         const mesh = getCachedNodeMesh(vectorNode);
         if (vectorNode.fill && mesh.fill.indices.length > 0) {
-          drawPersistentSolid(
+          drawPersistentPaint(
             worldMat,
             mesh.fill,
-            vectorNode.fill.color,
-            opacity * (vectorNode.fill.opacity ?? 1),
+            vectorNode.fill,
+            vectorNode.width,
+            vectorNode.height,
+            opacity,
             vectorNode.blendMode,
           );
         }
@@ -988,11 +1138,13 @@ export class WebGLBackend implements RenderBackend {
             });
           } else if (prim.kind === 'mesh') {
             if (prim.fill) {
-              drawPersistentSolid(
+              drawPersistentPaint(
                 worldMat,
                 prim.mesh,
-                prim.fill.color,
-                opacity * (prim.opacity ?? 1) * (prim.fill.opacity ?? 1),
+                prim.fill,
+                node.width,
+                node.height,
+                opacity * (prim.opacity ?? 1),
                 prim.blendMode ?? node.blendMode,
               );
             }
@@ -1012,11 +1164,13 @@ export class WebGLBackend implements RenderBackend {
           } else if (prim.kind === 'path') {
             const contours = flattenPathContours(prim.commands, 0.5).map((c) => c.points);
             if (prim.fill) {
-              drawTransientSolid(
+              drawTransientPaint(
                 worldMat,
                 tessellateFill(contours, prim.fillRule),
-                prim.fill.color,
-                opacity * (prim.fill.opacity ?? 1),
+                prim.fill,
+                node.width,
+                node.height,
+                opacity,
                 node.blendMode,
               );
             }
@@ -1199,16 +1353,19 @@ export class WebGLBackend implements RenderBackend {
       for (const e of this.featheredMasks.values()) gl.deleteTexture(e.texture);
       for (const t of this.trackedLuts) gl.deleteTexture(t);
       for (const t of this.inlineBitmaps.values()) gl.deleteTexture(t);
+      for (const t of this.gradientTextures.values()) gl.deleteTexture(t);
       if (this.defaultMaskTex) gl.deleteTexture(this.defaultMaskTex);
       if (this.identityLutTex) gl.deleteTexture(this.identityLutTex);
       if (this.programs) {
         gl.deleteProgram(this.programs.solid.program);
+        gl.deleteProgram(this.programs.gradient.program);
         gl.deleteProgram(this.programs.image.program);
       }
     }
     this.meshCache = new WeakMap();
     this.lutTextures = new WeakMap();
     this.inlineBitmaps.clear();
+    this.gradientTextures.clear();
     this.trackedMeshes.length = 0;
     this.nodeAssetMap.clear();
     this.imageTextures.clear();

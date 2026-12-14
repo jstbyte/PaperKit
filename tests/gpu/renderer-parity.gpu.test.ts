@@ -574,4 +574,144 @@ describe('headless Chromium GPU renderer parity', () => {
     restoredAssets.clear();
     engine.dispose();
   });
+
+  it('renders matching linear and radial gradient pixels in WebGL2 and WebGPU', async () => {
+    const engine = createPaperEngine([], {
+      document: {
+        surfaceMode: 'infinite',
+        initialPages: [],
+      },
+    });
+    engine.viewport.setViewportSize(240, 120);
+    engine.viewport.setTransform(1, 0, 0);
+
+    const linRect = createDefaultShapeNode('rect', {
+      id: 'gpu-lin',
+      x: 10,
+      y: 10,
+      width: 100,
+      height: 100,
+      fill: {
+        kind: 'linear-gradient',
+        x0: 0,
+        y0: 0,
+        x1: 1,
+        y1: 0,
+        stops: [
+          { offset: 0, color: '#ff0000' },
+          { offset: 1, color: '#0000ff' },
+        ],
+      },
+      stroke: null,
+    });
+
+    const radRect = createDefaultShapeNode('rect', {
+      id: 'gpu-rad',
+      x: 130,
+      y: 10,
+      width: 100,
+      height: 100,
+      fill: {
+        kind: 'radial-gradient',
+        cx: 0.5,
+        cy: 0.5,
+        r: 0.5,
+        stops: [
+          { offset: 0, color: '#00ff00' },
+          { offset: 1, color: '#000000' },
+        ],
+      },
+      stroke: null,
+    });
+    engine.doc.addNodes([linRect, radRect], false);
+
+    const assertGradientPixels = (readPixel: (x: number, y: number) => Uint8Array) => {
+      // Linear left edge ~red, right edge ~blue
+      const leftPx = readPixel(12, 60);
+      expect(leftPx[0]).toBeGreaterThan(220);
+      expect(leftPx[2]).toBeLessThan(35);
+      const rightPx = readPixel(108, 60);
+      expect(rightPx[2]).toBeGreaterThan(220);
+      expect(rightPx[0]).toBeLessThan(35);
+
+      // Radial center ~green, edge ~black
+      const centerPx = readPixel(180, 60);
+      expect(centerPx[1]).toBeGreaterThan(220);
+      expect(centerPx[0]).toBeLessThan(35);
+      const edgePx = readPixel(228, 60);
+      expect(edgePx[1]).toBeLessThan(35);
+    };
+
+    const glCanvas = document.createElement('canvas');
+    glCanvas.width = 240;
+    glCanvas.height = 120;
+    const glBackend = createWebGLBackend({ clearColor: '#ffffff' });
+    await engine.attachRenderer(glCanvas, glBackend, 1);
+    engine.renderNow();
+    const gl = glCanvas.getContext('webgl2')!;
+    assertGradientPixels((x, y) => {
+      const px = new Uint8Array(4);
+      gl.readPixels(x, 120 - 1 - y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      return px;
+    });
+
+    const gpuAdapter =
+      typeof navigator !== 'undefined' && navigator.gpu
+        ? await navigator.gpu.requestAdapter()
+        : null;
+    if (gpuAdapter) {
+      const gpuCanvas = document.createElement('canvas');
+      gpuCanvas.width = 240;
+      gpuCanvas.height = 120;
+      document.body.appendChild(gpuCanvas);
+      const origGetContext = gpuCanvas.getContext.bind(gpuCanvas);
+      let gpuContext: GPUCanvasContext | null = null;
+      let gpuDevice: GPUDevice | null = null;
+      gpuCanvas.getContext = ((type: string, ...args: unknown[]) => {
+        const ctx = origGetContext(type as '2d', ...(args as []));
+        if (type === 'webgpu' && ctx) {
+          const gctx = ctx as unknown as GPUCanvasContext;
+          const origConfigure = gctx.configure.bind(gctx);
+          gctx.configure = (cfg: GPUCanvasConfiguration) => {
+            gpuDevice = cfg.device;
+            origConfigure({
+              ...cfg,
+              usage: (cfg.usage ?? GPUTextureUsage.RENDER_ATTACHMENT) | GPUTextureUsage.COPY_SRC,
+            });
+          };
+          gpuContext = gctx;
+        }
+        return ctx;
+      }) as typeof gpuCanvas.getContext;
+
+      const gpuBackend = createWebGPUBackend({ sampleCount: 4, clearColor: '#ffffff' });
+      await engine.attachRenderer(gpuCanvas, gpuBackend, 1);
+      engine.renderNow();
+
+      const dev = gpuDevice!;
+      const tex = gpuContext!.getCurrentTexture();
+      const bytesPerRow = Math.ceil((240 * 4) / 256) * 256;
+      const readBuf = dev.createBuffer({
+        size: bytesPerRow * 120,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      });
+      const enc = dev.createCommandEncoder();
+      enc.copyTextureToBuffer({ texture: tex }, { buffer: readBuf, bytesPerRow }, { width: 240, height: 120 });
+      dev.queue.submit([enc.finish()]);
+      await readBuf.mapAsync(GPUMapMode.READ);
+      const gpuData = new Uint8Array(readBuf.getMappedRange());
+      const isBgra = navigator.gpu.getPreferredCanvasFormat() === 'bgra8unorm';
+      assertGradientPixels((x, y) => {
+        const off = y * bytesPerRow + x * 4;
+        return isBgra
+          ? new Uint8Array([gpuData[off + 2], gpuData[off + 1], gpuData[off], gpuData[off + 3]])
+          : new Uint8Array([gpuData[off], gpuData[off + 1], gpuData[off + 2], gpuData[off + 3]]);
+      });
+      readBuf.unmap();
+      readBuf.destroy();
+      gpuCanvas.remove();
+    }
+
+    engine.dispose();
+  });
 });

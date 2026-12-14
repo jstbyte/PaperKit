@@ -429,7 +429,7 @@ describe('shapesPlugin, transformPlugin, and cropPlugin', () => {
     engine.commands.execute('node.setOpacity', created.id, 0.5);
     engine.commands.execute('node.setBlendMode', created.id, 'multiply');
     const updatedShape = engine.doc.state$.get().nodes[0] as ShapeNode;
-    expect(updatedShape.fill?.color).toBe('#ef4444');
+    expect(updatedShape.fill).toEqual({ kind: 'solid', color: '#ef4444' });
     expect(updatedShape.stroke?.width).toBe(6);
     expect(updatedShape.opacity).toBe(0.5);
     expect(updatedShape.blendMode).toBe('multiply');

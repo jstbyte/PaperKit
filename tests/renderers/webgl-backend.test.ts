@@ -572,4 +572,86 @@ describe('WebGLBackend', () => {
     backend2.dispose();
     assets.clear();
   });
+
+  it('renders linear and radial gradient fills using cached 256x1 ramp textures', async () => {
+    const mock = createMockWebGL2Context();
+    const assets = new AssetStore();
+    const registry = new NodeTypeRegistry();
+    const linShape = createDefaultShapeNode('rect', {
+      id: 'lin-gl',
+      width: 100,
+      height: 50,
+      fill: {
+        kind: 'linear-gradient',
+        x0: 0,
+        y0: 0,
+        x1: 1,
+        y1: 0,
+        stops: [
+          { offset: 0, color: '#ff0000' },
+          { offset: 1, color: '#0000ff' },
+        ],
+      },
+    });
+    const radPath = createDefaultPathNode(
+      [
+        { kind: 'M', x: 0, y: 0 },
+        { kind: 'L', x: 50, y: 0 },
+        { kind: 'L', x: 50, y: 50 },
+        { kind: 'Z' },
+      ],
+      {
+        id: 'rad-gl',
+        x: 120,
+        width: 50,
+        height: 50,
+        viewBox: { width: 50, height: 50 },
+        closed: true,
+        fill: {
+          kind: 'radial-gradient',
+          cx: 0.5,
+          cy: 0.5,
+          r: 0.5,
+          stops: [
+            { offset: 0, color: '#00ff00' },
+            { offset: 0.5, color: '#00ff00' },
+            { offset: 1, color: '#000000' },
+          ],
+        },
+      },
+    );
+
+    const backend = createWebGLBackend();
+    await backend.init(mock.canvas, assets, registry);
+    const frame: RenderFrame = {
+      doc: createDefaultDocumentState({ nodes: [linShape, radPath] }),
+      visibleNodes: [linShape, radPath],
+      viewport: {
+        zoom: 1,
+        panX: 0,
+        panY: 0,
+        matrix: [1, 0, 0, 1, 0, 0],
+        inverse: [1, 0, 0, 1, 0, 0],
+      },
+      width: 300,
+      height: 200,
+      dpr: 1,
+      overlaysBefore: [],
+      overlaysAfter: [],
+      marqueeRect: null,
+      selectionOverlay: null,
+    };
+
+    backend.renderFrame(frame);
+    const rampUploads = mock.texImageCalls.filter((c) => c.width === 256 && c.height === 1);
+    expect(rampUploads.length).toBeGreaterThanOrEqual(3);
+    expect(mock.drawElementsCalls.length).toBeGreaterThanOrEqual(2);
+
+    const uploadsAfterFirst = mock.texImageCalls.length;
+    backend.renderFrame(frame);
+    expect(mock.texImageCalls.length).toBe(uploadsAfterFirst);
+
+    backend.dispose();
+    assets.clear();
+  });
 });

@@ -6,10 +6,12 @@ import {
   type GroupNode,
   type ImageNode,
   type PageSurface,
+  type Paint,
   type PathNode,
   type SceneNode,
   type ShapeNode,
 } from '../core/document/types.ts';
+import { normalizeGradientStops } from '../core/render/gradient.ts';
 import { composeNodeMatrix } from '../utils/matrix.ts';
 import { scalePathCommands, type PathCommand } from '../utils/path.ts';
 import { renderImageNodeToRgba } from './image-processor.ts';
@@ -101,6 +103,51 @@ function applyStrokeStyle(
   } else {
     ctx.setLineDash([]);
   }
+}
+
+function applyFillPaint2D(
+  ctx: OffscreenCanvasRenderingContext2D,
+  paint: Paint,
+  boxWidth: number,
+  boxHeight: number,
+): boolean {
+  if (paint.kind === 'solid') {
+    ctx.fillStyle = paint.color;
+    return true;
+  }
+  const norm = normalizeGradientStops(paint.stops);
+  if (norm.length === 0) return false;
+
+  if (paint.kind === 'linear-gradient') {
+    const x0 = paint.x0 * boxWidth;
+    const y0 = paint.y0 * boxHeight;
+    const x1 = paint.x1 * boxWidth;
+    const y1 = paint.y1 * boxHeight;
+    if ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0) <= 1e-8) {
+      ctx.fillStyle = norm[0].cssColor;
+      return true;
+    }
+    const grad = ctx.createLinearGradient(x0, y0, x1, y1);
+    for (const s of norm) {
+      grad.addColorStop(s.offset, s.cssColor);
+    }
+    ctx.fillStyle = grad;
+    return true;
+  }
+
+  const cx = paint.cx * boxWidth;
+  const cy = paint.cy * boxHeight;
+  const r = Math.max(0, paint.r) * Math.max(boxWidth, boxHeight);
+  if (r <= 1e-6) {
+    ctx.fillStyle = norm[norm.length - 1].cssColor;
+    return true;
+  }
+  const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
+  for (const s of norm) {
+    grad.addColorStop(s.offset, s.cssColor);
+  }
+  ctx.fillStyle = grad;
+  return true;
 }
 
 function drawNode2D(
@@ -218,8 +265,9 @@ function drawNode2D(
       if (p.fill) {
         ctx.save();
         ctx.globalAlpha *= p.fill.opacity ?? 1;
-        ctx.fillStyle = p.fill.color;
-        ctx.fill(p.fillRule);
+        if (applyFillPaint2D(ctx, p.fill, p.width, p.height)) {
+          ctx.fill(p.fillRule);
+        }
         ctx.restore();
       }
       if (p.stroke && p.stroke.width > 0) {
@@ -241,8 +289,9 @@ function drawNode2D(
     if (s.shape !== 'line' && s.fill) {
       ctx.save();
       ctx.globalAlpha *= s.fill.opacity ?? 1;
-      ctx.fillStyle = s.fill.color;
-      ctx.fill('nonzero');
+      if (applyFillPaint2D(ctx, s.fill, s.width, s.height)) {
+        ctx.fill('nonzero');
+      }
       ctx.restore();
     }
     if (s.stroke && s.stroke.width > 0) {

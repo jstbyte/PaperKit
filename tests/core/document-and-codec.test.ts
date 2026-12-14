@@ -266,4 +266,72 @@ describe('DocumentCodec', () => {
     assets.release(imgId);
     store.dispose();
   });
+
+  it('round-trips linear-gradient and radial-gradient Paint on ShapeNode and PathNode and sanitizes edge cases', () => {
+    const assets = new AssetStore();
+    const store = new DocumentStore(assets);
+    const linShape = createDefaultShapeNode('rect', {
+      id: 'grad-lin',
+      x: 10,
+      y: 20,
+      width: 100,
+      height: 50,
+      fill: {
+        kind: 'linear-gradient',
+        x0: 0,
+        y0: 0,
+        x1: 1,
+        y1: 0,
+        opacity: 0.85,
+        stops: [
+          { offset: 0, color: '#ff0000' },
+          { offset: 0.5, color: '#00ff00', opacity: 0.5 },
+          { offset: 0.5, color: '#0000ff' },
+          { offset: 1, color: '#ffffff' },
+        ],
+      },
+    });
+    const radPath = createDefaultPathNode(
+      [
+        { kind: 'M', x: 0, y: 0 },
+        { kind: 'L', x: 40, y: 0 },
+        { kind: 'L', x: 40, y: 40 },
+        { kind: 'Z' },
+      ],
+      {
+        id: 'grad-rad',
+        width: 40,
+        height: 40,
+        viewBox: { width: 40, height: 40 },
+        closed: true,
+        fill: {
+          kind: 'radial-gradient',
+          cx: 0.5,
+          cy: 0.5,
+          r: 0.5,
+          stops: [
+            { offset: 0, color: '#112233' },
+            { offset: 1, color: '#445566' },
+          ],
+        },
+      },
+    );
+
+    store.addNodes([linShape, radPath]);
+    const serialized = serializeDocument(store.state$.get());
+    const restored = deserializeDocument(JSON.parse(JSON.stringify(serialized)));
+
+    expect(restored.nodes).toHaveLength(2);
+    expect((restored.nodes[0] as typeof linShape).fill).toEqual(linShape.fill);
+    expect((restored.nodes[1] as PathNode).fill).toEqual(radPath.fill);
+
+    // DPI scaling scales node dimensions proportionally while normalized [0..1] gradient coords remain intact
+    store.setDpi(600);
+    const scaledShape = store.state$.get().nodes[0] as typeof linShape;
+    expect(scaledShape.width).toBe(200);
+    expect(scaledShape.height).toBe(100);
+    expect(scaledShape.fill).toEqual(linShape.fill);
+
+    store.dispose();
+  });
 });

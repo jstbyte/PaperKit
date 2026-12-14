@@ -8,6 +8,7 @@ import {
   type GroupNode,
   type ImageNode,
   type MaskConfig,
+  type Paint,
   type PathNode,
   type SceneNode,
   type ShapeNode,
@@ -77,6 +78,22 @@ type DrawCommand =
       readonly vertexOffsetBytes: number;
       readonly indexOffsetBytes: number;
       readonly indexCount: number;
+    }
+  | {
+      readonly kind: 'gradient-persistent';
+      readonly blendMode: BlendMode;
+      readonly uniformOffset: number;
+      readonly buffers: GpuMeshBuffers;
+      readonly texBindGroup: GPUBindGroup;
+    }
+  | {
+      readonly kind: 'gradient-transient';
+      readonly blendMode: BlendMode;
+      readonly uniformOffset: number;
+      readonly vertexOffsetBytes: number;
+      readonly indexOffsetBytes: number;
+      readonly indexCount: number;
+      readonly texBindGroup: GPUBindGroup;
     }
   | {
       readonly kind: 'image';
@@ -436,6 +453,109 @@ export class WebGPUBackend implements RenderBackend {
       });
     };
 
+    const writeGradientUniform = (
+      mat: Mat2D,
+      paint: Exclude<Paint, { kind: 'solid' }>,
+      boxWidth: number,
+      boxHeight: number,
+      opacity: number,
+    ): { readonly uniformOffset: number; readonly texBindGroup: GPUBindGroup } | null => {
+      const effOpacity = Math.min(1, Math.max(0, opacity * (paint.opacity ?? 1)));
+      if (paint.stops.length === 0 || effOpacity <= 0) return null;
+      const currentSlot = slot++;
+      const base = this.ensureUniformSlot(currentSlot);
+      writeMat4FromMat2D(this.uniformScratch, base, mat, pixelW, pixelH);
+      if (paint.kind === 'linear-gradient') {
+        this.uniformScratch[base + 16] = paint.x0 * boxWidth;
+        this.uniformScratch[base + 17] = paint.y0 * boxHeight;
+        this.uniformScratch[base + 18] = paint.x1 * boxWidth;
+        this.uniformScratch[base + 19] = paint.y1 * boxHeight;
+        this.uniformScratch[base + 20] = 0;
+      } else {
+        this.uniformScratch[base + 16] = paint.cx * boxWidth;
+        this.uniformScratch[base + 17] = paint.cy * boxHeight;
+        this.uniformScratch[base + 18] = Math.max(0, paint.r) * Math.max(boxWidth, boxHeight);
+        this.uniformScratch[base + 19] = 0;
+        this.uniformScratch[base + 20] = 1;
+      }
+      this.uniformScratch[base + 21] = effOpacity;
+      this.uniformScratch[base + 22] = 0;
+      this.uniformScratch[base + 23] = 0;
+      const texBindGroup = this.textures!.getGradientBindGroup(
+        this.pipelines!.gradientTexBindGroupLayout,
+        this.pipelines!.sampler,
+        paint.stops,
+      );
+      return { uniformOffset: currentSlot * UNIFORM_SLOT_BYTES, texBindGroup };
+    };
+
+    const pushPersistentPaint = (
+      mat: Mat2D,
+      mesh: TessellatedMesh,
+      paint: Paint,
+      boxWidth: number,
+      boxHeight: number,
+      opacity: number,
+      blendMode: BlendMode,
+    ): void => {
+      if (paint.kind === 'solid') {
+        pushPersistentSolid(
+          mat,
+          mesh,
+          paint.color,
+          opacity * (paint.opacity ?? 1),
+          blendMode,
+        );
+        return;
+      }
+      const buffers = this.vectors!.getMeshBuffers(mesh);
+      if (!buffers) return;
+      const grad = writeGradientUniform(mat, paint, boxWidth, boxHeight, opacity);
+      if (!grad) return;
+      this.drawQueue.push({
+        kind: 'gradient-persistent',
+        blendMode,
+        uniformOffset: grad.uniformOffset,
+        buffers,
+        texBindGroup: grad.texBindGroup,
+      });
+    };
+
+    const pushTransientPaint = (
+      mat: Mat2D,
+      mesh: TessellatedMesh,
+      paint: Paint,
+      boxWidth: number,
+      boxHeight: number,
+      opacity: number,
+      blendMode: BlendMode,
+    ): void => {
+      if (paint.kind === 'solid') {
+        pushTransientSolid(
+          mat,
+          mesh,
+          paint.color,
+          opacity * (paint.opacity ?? 1),
+          blendMode,
+        );
+        return;
+      }
+      if (paint.stops.length === 0 || opacity <= 0) return;
+      const slice = this.vectors!.pushTransientMesh(mesh);
+      if (!slice) return;
+      const grad = writeGradientUniform(mat, paint, boxWidth, boxHeight, opacity);
+      if (!grad) return;
+      this.drawQueue.push({
+        kind: 'gradient-transient',
+        blendMode,
+        uniformOffset: grad.uniformOffset,
+        vertexOffsetBytes: slice.vertexOffsetBytes,
+        indexOffsetBytes: slice.indexOffsetBytes,
+        indexCount: slice.indexCount,
+        texBindGroup: grad.texBindGroup,
+      });
+    };
+
     const pushUnitQuadFill = (
       mat: Mat2D,
       colorStr: string | null | undefined,
@@ -792,11 +912,13 @@ export class WebGPUBackend implements RenderBackend {
         const vectorNode = node as PathNode | ShapeNode;
         const mesh = getCachedNodeMesh(vectorNode);
         if (vectorNode.fill && mesh.fill.indices.length > 0) {
-          pushPersistentSolid(
+          pushPersistentPaint(
             worldMat,
             mesh.fill,
-            vectorNode.fill.color,
-            opacity * (vectorNode.fill.opacity ?? 1),
+            vectorNode.fill,
+            vectorNode.width,
+            vectorNode.height,
+            opacity,
             vectorNode.blendMode,
           );
         }
@@ -831,11 +953,13 @@ export class WebGPUBackend implements RenderBackend {
             });
           } else if (prim.kind === 'mesh') {
             if (prim.fill) {
-              pushPersistentSolid(
+              pushPersistentPaint(
                 worldMat,
                 prim.mesh,
-                prim.fill.color,
-                opacity * (prim.opacity ?? 1) * (prim.fill.opacity ?? 1),
+                prim.fill,
+                node.width,
+                node.height,
+                opacity * (prim.opacity ?? 1),
                 prim.blendMode ?? node.blendMode,
               );
             }
@@ -855,11 +979,13 @@ export class WebGPUBackend implements RenderBackend {
           } else if (prim.kind === 'path') {
             const contours = flattenPathContours(prim.commands, 0.5).map((c) => c.points);
             if (prim.fill) {
-              pushTransientSolid(
+              pushTransientPaint(
                 worldMat,
                 tessellateFill(contours, prim.fillRule),
-                prim.fill.color,
-                opacity * (prim.fill.opacity ?? 1),
+                prim.fill,
+                node.width,
+                node.height,
+                opacity,
                 node.blendMode,
               );
             }
@@ -1006,6 +1132,21 @@ export class WebGPUBackend implements RenderBackend {
         if (!transient.vertexBuffer || !transient.indexBuffer) continue;
         pass.setPipeline(this.pipelines.solidPipelines[cmd.blendMode]);
         pass.setBindGroup(0, this.uniformBindGroup!, [cmd.uniformOffset]);
+        pass.setVertexBuffer(0, transient.vertexBuffer, cmd.vertexOffsetBytes);
+        pass.setIndexBuffer(transient.indexBuffer, 'uint32', cmd.indexOffsetBytes);
+        pass.drawIndexed(cmd.indexCount);
+      } else if (cmd.kind === 'gradient-persistent') {
+        pass.setPipeline(this.pipelines.gradientPipelines[cmd.blendMode]);
+        pass.setBindGroup(0, this.uniformBindGroup!, [cmd.uniformOffset]);
+        pass.setBindGroup(1, cmd.texBindGroup);
+        pass.setVertexBuffer(0, cmd.buffers.vertexBuffer);
+        pass.setIndexBuffer(cmd.buffers.indexBuffer, 'uint32');
+        pass.drawIndexed(cmd.buffers.indexCount);
+      } else if (cmd.kind === 'gradient-transient') {
+        if (!transient.vertexBuffer || !transient.indexBuffer) continue;
+        pass.setPipeline(this.pipelines.gradientPipelines[cmd.blendMode]);
+        pass.setBindGroup(0, this.uniformBindGroup!, [cmd.uniformOffset]);
+        pass.setBindGroup(1, cmd.texBindGroup);
         pass.setVertexBuffer(0, transient.vertexBuffer, cmd.vertexOffsetBytes);
         pass.setIndexBuffer(transient.indexBuffer, 'uint32', cmd.indexOffsetBytes);
         pass.drawIndexed(cmd.indexCount);

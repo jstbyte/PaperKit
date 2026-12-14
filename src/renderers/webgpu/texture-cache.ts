@@ -1,6 +1,10 @@
 import { selectPreviewBitmap, type AssetId, type AssetStore } from '../../core/assets/asset-store.ts';
 import type { BitmapLike } from '../../core/assets/types.ts';
-import type { FilterEffect, MaskConfig } from '../../core/document/types.ts';
+import type { FilterEffect, GradientStop, MaskConfig } from '../../core/document/types.ts';
+import {
+  buildGradientRampRgba,
+  serializeGradientStopsKey,
+} from '../../core/render/gradient.ts';
 import { buildFilterLut } from '../../core/render/lut.ts';
 import { featherMaskRgba } from '../../core/render/mask-feather.ts';
 
@@ -51,6 +55,7 @@ export class WebGPUTextureCache {
   private readonly luts = new WeakMap<readonly FilterEffect[], GPUTexture>();
   private readonly filterIds = new WeakMap<readonly FilterEffect[], number>();
   private readonly inlineBitmaps = new Map<BitmapLike, CachedInlineBitmap>();
+  private readonly gradientRamps = new Map<string, CachedInlineBitmap>();
   private nextFilterSeq = 1;
   private readonly trackedLuts: GPUTexture[] = [];
   private readonly bindGroups = new Map<string, GPUBindGroup>();
@@ -373,6 +378,39 @@ export class WebGPUTextureCache {
     return bg;
   }
 
+  /** Get or upload a `256x1` premultiplied RGBA8 gradient ramp `GPUBindGroup`. */
+  getGradientBindGroup(
+    layout: GPUBindGroupLayout,
+    sampler: GPUSampler,
+    stops: readonly GradientStop[],
+  ): GPUBindGroup {
+    const key = serializeGradientStopsKey(stops);
+    const existing = this.gradientRamps.get(key);
+    if (existing?.bindGroup) {
+      this.gradientRamps.delete(key);
+      this.gradientRamps.set(key, existing);
+      return existing.bindGroup;
+    }
+    if (this.gradientRamps.size >= 256) {
+      const oldest = this.gradientRamps.keys().next().value;
+      if (oldest !== undefined) {
+        const old = this.gradientRamps.get(oldest);
+        if (old) this.pendingDestroy.push(old.texture);
+        this.gradientRamps.delete(oldest);
+      }
+    }
+    const tex = this.createRgbaTexture(256, 1, buildGradientRampRgba(stops, 1));
+    const bg = this.device.createBindGroup({
+      layout,
+      entries: [
+        { binding: 0, resource: sampler },
+        { binding: 1, resource: tex.createView() },
+      ],
+    });
+    this.gradientRamps.set(key, { texture: tex, bindGroup: bg });
+    return bg;
+  }
+
   /** Invalidate cached image/mask textures matching `assetId`. */
   invalidateAsset(assetId: AssetId): void {
     for (const [k, img] of Array.from(this.images.entries())) {
@@ -426,11 +464,13 @@ export class WebGPUTextureCache {
     for (const entry of this.featheredMasks.values()) entry.texture.destroy();
     for (const tex of this.trackedLuts) tex.destroy();
     for (const entry of this.inlineBitmaps.values()) entry.texture.destroy();
+    for (const entry of this.gradientRamps.values()) entry.texture.destroy();
     this.images.clear();
     this.masks.clear();
     this.featheredMasks.clear();
     this.trackedLuts.length = 0;
     this.inlineBitmaps.clear();
+    this.gradientRamps.clear();
     this.bindGroups.clear();
     this.frameUsedKeys.clear();
     this.totalImageBytes = 0;

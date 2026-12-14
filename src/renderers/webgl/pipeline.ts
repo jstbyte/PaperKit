@@ -18,6 +18,45 @@ void main() {
 }
 `;
 
+const GRADIENT_VS = `#version 300 es
+precision highp float;
+in vec2 a_pos;
+uniform mat4 u_mvp;
+out vec2 v_localPos;
+void main() {
+  gl_Position = u_mvp * vec4(a_pos, 0.0, 1.0);
+  v_localPos = a_pos;
+}
+`;
+
+const GRADIENT_FS = `#version 300 es
+precision highp float;
+in vec2 v_localPos;
+uniform vec4 u_gradVec;
+uniform vec4 u_gradParams;
+uniform sampler2D u_ramp;
+out vec4 outColor;
+void main() {
+  float t = 0.0;
+  if (u_gradParams.x < 0.5) {
+    vec2 d = u_gradVec.zw - u_gradVec.xy;
+    float lenSq = dot(d, d);
+    if (lenSq > 1e-8) {
+      t = clamp(dot(v_localPos - u_gradVec.xy, d) / lenSq, 0.0, 1.0);
+    }
+  } else {
+    float r = u_gradVec.z;
+    if (r > 1e-6) {
+      t = clamp(length(v_localPos - u_gradVec.xy) / r, 0.0, 1.0);
+    } else {
+      t = 1.0;
+    }
+  }
+  vec4 c = texture(u_ramp, vec2((t * 255.0 + 0.5) / 256.0, 0.5));
+  outColor = c * u_gradParams.y;
+}
+`;
+
 const IMAGE_VS = `#version 300 es
 precision highp float;
 in vec2 a_pos;
@@ -141,6 +180,15 @@ export interface SolidProgramInfo {
   readonly uColor: WebGLUniformLocation | null;
 }
 
+export interface GradientProgramInfo {
+  readonly program: WebGLProgram;
+  readonly aPos: number;
+  readonly uMvp: WebGLUniformLocation | null;
+  readonly uGradVec: WebGLUniformLocation | null;
+  readonly uGradParams: WebGLUniformLocation | null;
+  readonly uRamp: WebGLUniformLocation | null;
+}
+
 export interface ImageProgramInfo {
   readonly program: WebGLProgram;
   readonly aPos: number;
@@ -157,12 +205,14 @@ export interface ImageProgramInfo {
 
 export interface WebGLProgramBundle {
   readonly solid: SolidProgramInfo;
+  readonly gradient: GradientProgramInfo;
   readonly image: ImageProgramInfo;
 }
 
-/** Compile and link solid vector + filtered image WebGL2 programs. */
+/** Compile and link solid vector, gradient vector, and filtered image WebGL2 programs. */
 export function createWebGLPrograms(gl: WebGL2RenderingContext): WebGLProgramBundle {
   const solidProg = linkProgram(gl, SOLID_VS, SOLID_FS);
+  const gradientProg = linkProgram(gl, GRADIENT_VS, GRADIENT_FS);
   const imageProg = linkProgram(gl, IMAGE_VS, IMAGE_FS);
 
   return {
@@ -171,6 +221,14 @@ export function createWebGLPrograms(gl: WebGL2RenderingContext): WebGLProgramBun
       aPos: gl.getAttribLocation(solidProg, 'a_pos'),
       uMvp: gl.getUniformLocation(solidProg, 'u_mvp'),
       uColor: gl.getUniformLocation(solidProg, 'u_color'),
+    },
+    gradient: {
+      program: gradientProg,
+      aPos: gl.getAttribLocation(gradientProg, 'a_pos'),
+      uMvp: gl.getUniformLocation(gradientProg, 'u_mvp'),
+      uGradVec: gl.getUniformLocation(gradientProg, 'u_gradVec'),
+      uGradParams: gl.getUniformLocation(gradientProg, 'u_gradParams'),
+      uRamp: gl.getUniformLocation(gradientProg, 'u_ramp'),
     },
     image: {
       program: imageProg,

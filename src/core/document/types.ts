@@ -9,12 +9,37 @@ import type { PathCommand } from '../../utils/path.ts';
 import { DEFAULT_DPI } from '../../utils/units.ts';
 import type { AssetId } from '../assets/types.ts';
 
-/** Vector fill paint descriptor (extensible discriminated union). */
-export type Paint = {
-  readonly kind: 'solid';
+/** Color stop on a normalized `[0..1]` gradient ramp. */
+export interface GradientStop {
+  readonly offset: number;
   readonly color: string;
   readonly opacity?: number;
-};
+}
+
+/** Vector fill paint descriptor (extensible discriminated union). */
+export type Paint =
+  | {
+      readonly kind: 'solid';
+      readonly color: string;
+      readonly opacity?: number;
+    }
+  | {
+      readonly kind: 'linear-gradient';
+      readonly x0: number;
+      readonly y0: number;
+      readonly x1: number;
+      readonly y1: number;
+      readonly stops: readonly GradientStop[];
+      readonly opacity?: number;
+    }
+  | {
+      readonly kind: 'radial-gradient';
+      readonly cx: number;
+      readonly cy: number;
+      readonly r: number;
+      readonly stops: readonly GradientStop[];
+      readonly opacity?: number;
+    };
 
 /** Centered vector stroke style in canonical document pixels. */
 export interface StrokeStyle {

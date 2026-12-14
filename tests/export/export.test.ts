@@ -614,4 +614,148 @@ describe('exportDocumentPdf', () => {
     expect(fallbackBytes.byteLength).toBeGreaterThan(100);
     assets.clear();
   });
+
+  it('exports linear and radial gradient fills to Canvas 2D raster and native PDF shadings without NaN on degenerate stops', async () => {
+    const assets = new AssetStore();
+    const page = createDefaultPageSurface({ width: 300, height: 200, margin: 0, backgroundColor: '#ffffff' });
+    const linShape = createDefaultShapeNode('rect', {
+      id: 'grad-rect',
+      x: 10,
+      y: 10,
+      width: 100,
+      height: 60,
+      fill: {
+        kind: 'linear-gradient',
+        x0: 0,
+        y0: 0,
+        x1: 1,
+        y1: 0,
+        stops: [
+          { offset: 0, color: '#ff0000' },
+          { offset: 0.5, color: '#00ff00' },
+          { offset: 0.5, color: '#0000ff' },
+          { offset: 1, color: '#ffffff' },
+        ],
+      },
+    });
+    const radPath = createDefaultPathNode(
+      [
+        { kind: 'M', x: 0, y: 0 },
+        { kind: 'L', x: 80, y: 0 },
+        { kind: 'L', x: 80, y: 80 },
+        { kind: 'Z' },
+      ],
+      {
+        id: 'grad-path',
+        x: 140,
+        y: 10,
+        width: 80,
+        height: 80,
+        viewBox: { width: 80, height: 80 },
+        closed: true,
+        fill: {
+          kind: 'radial-gradient',
+          cx: 0.5,
+          cy: 0.5,
+          r: 0.5,
+          stops: [
+            { offset: 0, color: '#ffff00' },
+            { offset: 1, color: '#ff00ff' },
+          ],
+        },
+      },
+    );
+    const degenerate = createDefaultShapeNode('rect', {
+      id: 'grad-degenerate',
+      x: 10,
+      y: 100,
+      width: 40,
+      height: 40,
+      fill: {
+        kind: 'linear-gradient',
+        x0: 0.5,
+        y0: 0.5,
+        x1: 0.5,
+        y1: 0.5,
+        stops: [{ offset: 0.2, color: '#112233' }],
+      },
+    });
+
+    const doc = createDefaultDocumentState({
+      pages: [page],
+      nodes: [linShape, radPath, degenerate],
+    });
+
+    // PDF export should emit native shading operator (`sh`) and Shading resource
+    const pdfBytes = await exportDocumentPdf(doc, assets, { useWorker: false });
+    const loaded = await PDFDocument.load(pdfBytes);
+    const streamText = readPageContentText(loaded, 0);
+    expect(streamText).toMatch(/\bsh\b/);
+    expect(streamText).not.toContain('NaN');
+    const shadings = loaded.getPage(0).node.Resources()?.lookup(PDFName.of('Shading'));
+    expect(shadings).toBeDefined();
+
+    // Raster export should invoke createLinearGradient and createRadialGradient
+    const origOffscreen = globalThis.OffscreenCanvas;
+    const linearCalls: number[][] = [];
+    const radialCalls: number[][] = [];
+    const stopCalls: Array<[number, string]> = [];
+    class MockGradient {
+      addColorStop(offset: number, color: string) {
+        expect(Number.isFinite(offset)).toBe(true);
+        stopCalls.push([offset, color]);
+      }
+    }
+    class MockOffscreenCanvas {
+      width: number;
+      height: number;
+      constructor(w: number, h: number) {
+        this.width = w;
+        this.height = h;
+      }
+      getContext() {
+        return {
+          scale: vi.fn(),
+          translate: vi.fn(),
+          save: vi.fn(),
+          restore: vi.fn(),
+          transform: vi.fn(),
+          beginPath: vi.fn(),
+          moveTo: vi.fn(),
+          lineTo: vi.fn(),
+          quadraticCurveTo: vi.fn(),
+          bezierCurveTo: vi.fn(),
+          closePath: vi.fn(),
+          fill: vi.fn(),
+          stroke: vi.fn(),
+          fillRect: vi.fn(),
+          setLineDash: vi.fn(),
+          createLinearGradient: vi.fn((x0: number, y0: number, x1: number, y1: number) => {
+            linearCalls.push([x0, y0, x1, y1]);
+            return new MockGradient();
+          }),
+          createRadialGradient: vi.fn((x0: number, y0: number, r0: number, x1: number, y1: number, r1: number) => {
+            radialCalls.push([x0, y0, r0, x1, y1, r1]);
+            return new MockGradient();
+          }),
+          fillStyle: '' as string | MockGradient,
+          globalAlpha: 1,
+          globalCompositeOperation: 'source-over',
+        };
+      }
+      convertToBlob = vi.fn(async () => new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' }));
+    }
+    globalThis.OffscreenCanvas = MockOffscreenCanvas as unknown as typeof OffscreenCanvas;
+    try {
+      await renderDocumentPageToRaster(doc, assets, { format: 'image/png' });
+      expect(linearCalls.length).toBeGreaterThanOrEqual(1);
+      expect(linearCalls[0]).toEqual([0, 0, 100, 0]);
+      expect(radialCalls.length).toBeGreaterThanOrEqual(1);
+      expect(radialCalls[0]).toEqual([40, 40, 0, 40, 40, 40]);
+      expect(stopCalls.length).toBeGreaterThanOrEqual(6);
+    } finally {
+      globalThis.OffscreenCanvas = origOffscreen;
+      assets.clear();
+    }
+  });
 });

@@ -5,6 +5,7 @@ import {
   createDefaultPageSurface,
   type CustomNode,
   type DocumentState,
+  type GradientStop,
   type GroupNode,
   type PageSurface,
   type Paint,
@@ -35,6 +36,66 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function asFinite(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function clamp01(v: number): number {
+  return Math.min(1, Math.max(0, v));
+}
+
+function sanitizeGradientStops(raw: unknown): GradientStop[] {
+  if (!Array.isArray(raw)) return [];
+  const stops: GradientStop[] = [];
+  for (const item of raw) {
+    if (!isRecord(item) || typeof item.color !== 'string') continue;
+    const opacity =
+      typeof item.opacity === 'number' && Number.isFinite(item.opacity)
+        ? clamp01(item.opacity)
+        : undefined;
+    stops.push({
+      offset: clamp01(asFinite(item.offset, 0)),
+      color: item.color,
+      ...(opacity !== undefined ? { opacity } : {}),
+    });
+  }
+  return stops;
+}
+
+function sanitizePaint(raw: unknown): Paint | null {
+  if (!isRecord(raw) || typeof raw.kind !== 'string') return null;
+  const opacity =
+    typeof raw.opacity === 'number' && Number.isFinite(raw.opacity)
+      ? clamp01(raw.opacity)
+      : undefined;
+
+  if (raw.kind === 'solid' && typeof raw.color === 'string') {
+    return {
+      kind: 'solid',
+      color: raw.color,
+      ...(opacity !== undefined ? { opacity } : {}),
+    };
+  }
+  if (raw.kind === 'linear-gradient') {
+    return {
+      kind: 'linear-gradient',
+      x0: asFinite(raw.x0, 0),
+      y0: asFinite(raw.y0, 0),
+      x1: asFinite(raw.x1, 1),
+      y1: asFinite(raw.y1, 0),
+      stops: sanitizeGradientStops(raw.stops),
+      ...(opacity !== undefined ? { opacity } : {}),
+    };
+  }
+  if (raw.kind === 'radial-gradient') {
+    return {
+      kind: 'radial-gradient',
+      cx: asFinite(raw.cx, 0.5),
+      cy: asFinite(raw.cy, 0.5),
+      r: Math.max(0, asFinite(raw.r, 0.5)),
+      stops: sanitizeGradientStops(raw.stops),
+      ...(opacity !== undefined ? { opacity } : {}),
+    };
+  }
+  return null;
 }
 
 function hydratePage(raw: unknown, index: number): PageSurface | null {
@@ -169,10 +230,7 @@ function hydrateNodeRecursive(
       commands: raw.commands,
       closed: Boolean(raw.closed),
       fillRule: raw.fillRule === 'evenodd' ? 'evenodd' : 'nonzero',
-      fill:
-        isRecord(raw.fill) && raw.fill.kind === 'solid' && typeof raw.fill.color === 'string'
-          ? (raw.fill as unknown as Paint)
-          : null,
+      fill: sanitizePaint(raw.fill),
     };
   }
 
@@ -193,10 +251,7 @@ function hydrateNodeRecursive(
         typeof raw.sides === 'number' && Number.isFinite(raw.sides)
           ? raw.sides
           : undefined,
-      fill:
-        isRecord(raw.fill) && raw.fill.kind === 'solid' && typeof raw.fill.color === 'string'
-          ? (raw.fill as unknown as Paint)
-          : null,
+      fill: sanitizePaint(raw.fill),
     };
   }
 

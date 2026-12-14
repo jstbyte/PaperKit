@@ -16,6 +16,11 @@ import {
   type StrokeStyle,
 } from '../core/document/types.ts';
 import { getCachedNodeAabb, rectsIntersect } from '../core/input/hit-test.ts';
+import {
+  evaluateGradientPaintRgba,
+  normalizeGradientStops,
+  type NormalizedGradientStop,
+} from '../core/render/gradient.ts';
 import { parseColor } from '../utils/color.ts';
 import { composeNodeMatrix, type Mat2D } from '../utils/matrix.ts';
 import { scalePathCommands, type PathCommand } from '../utils/path.ts';
@@ -266,6 +271,7 @@ export async function exportDocumentPdf(
 
   const {
     PDFDocument,
+    PDFDict,
     PDFName,
     PDFOperator,
     PDFOperatorNames,
@@ -278,6 +284,9 @@ export async function exportDocumentPdf(
     lineTo,
     appendBezierCurve,
     closePath,
+    clip,
+    clipEvenOdd,
+    endPath,
     fill,
     stroke,
     fillAndStroke,
@@ -356,7 +365,114 @@ export async function exportDocumentPdf(
     Awaited<ReturnType<typeof pdfDoc.embedPng>>
   >();
 
-  const emitPathCommands = (
+  let shadingCounter = 1;
+  const buildPdfGradientFunction = (stops: readonly NormalizedGradientStop[]) => {
+    const padded = [...stops];
+    if (padded[0].offset > 1e-5) {
+      padded.unshift({ ...padded[0], offset: 0 });
+    }
+    if (padded[padded.length - 1].offset < 1 - 1e-5) {
+      padded.push({ ...padded[padded.length - 1], offset: 1 });
+    }
+
+    const segments: Array<{
+      readonly fn: ReturnType<typeof pdfDoc.context.register>;
+      readonly endOffset: number;
+    }> = [];
+    for (let i = 0; i < padded.length - 1; i++) {
+      const a = padded[i];
+      const b = padded[i + 1];
+      if (b.offset - a.offset <= 1e-6) continue;
+      const fnRef = pdfDoc.context.register(
+        pdfDoc.context.obj({
+          FunctionType: 2,
+          Domain: [0, 1],
+          C0: [a.r, a.g, a.b],
+          C1: [b.r, b.g, b.b],
+          N: 1,
+        }),
+      );
+      segments.push({ fn: fnRef, endOffset: b.offset });
+    }
+
+    if (segments.length === 0) {
+      const s = padded[0];
+      return pdfDoc.context.register(
+        pdfDoc.context.obj({
+          FunctionType: 2,
+          Domain: [0, 1],
+          C0: [s.r, s.g, s.b],
+          C1: [s.r, s.g, s.b],
+          N: 1,
+        }),
+      );
+    }
+    if (segments.length === 1) {
+      return segments[0].fn;
+    }
+    const bounds = segments.slice(0, -1).map((seg) => seg.endOffset);
+    const encode: number[] = [];
+    for (let i = 0; i < segments.length; i++) {
+      encode.push(0, 1);
+    }
+    return pdfDoc.context.register(
+      pdfDoc.context.obj({
+        FunctionType: 3,
+        Domain: [0, 1],
+        Functions: segments.map((seg) => seg.fn),
+        Bounds: bounds,
+        Encode: encode,
+      }),
+    );
+  };
+
+  const registerPageShading = (
+    page: ReturnType<typeof pdfDoc.addPage>,
+    paint: Exclude<Paint, { kind: 'solid' }>,
+    stops: readonly NormalizedGradientStop[],
+    boxWidth: number,
+    boxHeight: number,
+  ): ReturnType<typeof PDFName.of> => {
+    const fnRef = buildPdfGradientFunction(stops);
+    const coords =
+      paint.kind === 'linear-gradient'
+        ? [
+            paint.x0 * boxWidth,
+            paint.y0 * boxHeight,
+            paint.x1 * boxWidth,
+            paint.y1 * boxHeight,
+          ]
+        : [
+            paint.cx * boxWidth,
+            paint.cy * boxHeight,
+            0,
+            paint.cx * boxWidth,
+            paint.cy * boxHeight,
+            Math.max(0, paint.r) * Math.max(boxWidth, boxHeight),
+          ];
+    const shRef = pdfDoc.context.register(
+      pdfDoc.context.obj({
+        ShadingType: paint.kind === 'linear-gradient' ? 2 : 3,
+        ColorSpace: PDFName.of('DeviceRGB'),
+        Coords: coords,
+        Domain: [0, 1],
+        Function: fnRef,
+        Extend: [true, true],
+      }),
+    );
+    page.node.normalize();
+    const resources = page.node.Resources()!;
+    let shadings = resources.lookupMaybe(PDFName.of('Shading'), PDFDict);
+    if (!shadings) {
+      shadings = pdfDoc.context.obj({});
+      resources.set(PDFName.of('Shading'), shadings);
+    }
+    const name = PDFName.of(`SH${shadingCounter++}`);
+    shadings.set(name, shRef);
+    return name;
+  };
+
+  const emitPathCommands = async (
     page: ReturnType<typeof pdfDoc.addPage>,
     cmds: readonly PathCommand[],
     closed: boolean,
@@ -364,7 +480,9 @@ export async function exportDocumentPdf(
     fillPaint: Paint | null,
     strokeStyle: StrokeStyle | null,
     opacity: number,
-  ): void => {
+    boxWidth: number = 0,
+    boxHeight: number = 0,
+  ): Promise<void> => {
     if (cmds.length === 0) return;
 
     const ops: ReturnType<typeof moveTo>[] = [];
@@ -422,11 +540,124 @@ export async function exportDocumentPdf(
     }
     if (!hasMove) return;
 
-    const fillRgba = fillPaint ? parseColor(fillPaint.color) : null;
     const strokeRgba =
       strokeStyle && strokeStyle.width > 0 ? parseColor(strokeStyle.color) : null;
-    const doFill = Boolean(fillRgba && fillRgba.a > 0);
     const doStroke = Boolean(strokeRgba && strokeRgba.a > 0);
+
+    if (fillPaint && fillPaint.kind !== 'solid') {
+      const norm = normalizeGradientStops(fillPaint.stops);
+      const gradOpacity = opacity * (fillPaint.opacity ?? 1);
+      if (norm.length > 0 && gradOpacity > 0 && boxWidth > 0 && boxHeight > 0) {
+        const isZeroLinear =
+          fillPaint.kind === 'linear-gradient' &&
+          (fillPaint.x1 - fillPaint.x0) * boxWidth * ((fillPaint.x1 - fillPaint.x0) * boxWidth) +
+            (fillPaint.y1 - fillPaint.y0) * boxHeight * ((fillPaint.y1 - fillPaint.y0) * boxHeight) <=
+            1e-8;
+        const isZeroRadial =
+          fillPaint.kind === 'radial-gradient' &&
+          Math.max(0, fillPaint.r) * Math.max(boxWidth, boxHeight) <= 1e-6;
+
+        if (norm.length === 1 || isZeroLinear || isZeroRadial) {
+          const fallbackStop = isZeroRadial ? norm[norm.length - 1] : norm[0];
+          const alpha = gradOpacity * fallbackStop.a;
+          if (alpha > 0) {
+            const preOps: ReturnType<typeof pushGraphicsState>[] = [pushGraphicsState()];
+            if (alpha < 0.999) {
+              preOps.push(setGraphicsState(getAlphaStateName(page, alpha, alpha)));
+            }
+            preOps.push(setFillingRgbColor(fallbackStop.r, fallbackStop.g, fallbackStop.b));
+            const fillOp =
+              fillRule === 'evenodd'
+                ? PDFOperator.of(PDFOperatorNames.FillEvenOdd)
+                : fill();
+            page.pushOperators(...preOps, ...ops, fillOp, popGraphicsState());
+          }
+        } else {
+          let minA = 1;
+          let maxA = 0;
+          for (const s of norm) {
+            if (s.a < minA) minA = s.a;
+            if (s.a > maxA) maxA = s.a;
+          }
+          const clipOp = fillRule === 'evenodd' ? clipEvenOdd() : clip();
+
+          if (maxA - minA < 1e-3) {
+            const fillAlpha = gradOpacity * maxA;
+            if (fillAlpha > 0) {
+              const shName = registerPageShading(page, fillPaint, norm, boxWidth, boxHeight);
+              const preOps: ReturnType<typeof pushGraphicsState>[] = [pushGraphicsState()];
+              if (fillAlpha < 0.999) {
+                preOps.push(setGraphicsState(getAlphaStateName(page, fillAlpha, fillAlpha)));
+              }
+              page.pushOperators(
+                ...preOps,
+                ...ops,
+                clipOp,
+                endPath(),
+                PDFOperator.of(PDFOperatorNames.ShadingFill, [shName]),
+                popGraphicsState(),
+              );
+            }
+          } else {
+            // Varying stop opacity: clip to native PDF path and draw rasterized gradient PNG
+            const gradW = Math.min(512, Math.max(16, Math.round(boxWidth)));
+            const gradH = Math.min(512, Math.max(16, Math.round(boxHeight)));
+            const rgba = new Uint8Array(gradW * gradH * 4);
+            for (let py = 0; py < gradH; py++) {
+              const ly = ((py + 0.5) / gradH) * boxHeight;
+              for (let px = 0; px < gradW; px++) {
+                const lx = ((px + 0.5) / gradW) * boxWidth;
+                const [r, g, b, a] = evaluateGradientPaintRgba(
+                  fillPaint,
+                  lx,
+                  ly,
+                  boxWidth,
+                  boxHeight,
+                  1,
+                );
+                const off = (py * gradW + px) * 4;
+                rgba[off] = r;
+                rgba[off + 1] = g;
+                rgba[off + 2] = b;
+                rgba[off + 3] = a;
+              }
+            }
+            const pngBytes = await encodeRgbaPng(gradW, gradH, rgba);
+            const embeddedGrad = await pdfDoc.embedPng(pngBytes);
+            const preOps: ReturnType<typeof pushGraphicsState>[] = [pushGraphicsState()];
+            if (gradOpacity < 0.999) {
+              preOps.push(setGraphicsState(getAlphaStateName(page, gradOpacity, gradOpacity)));
+            }
+            page.pushOperators(
+              ...preOps,
+              ...ops,
+              clipOp,
+              endPath(),
+              concatTransformationMatrix(1, 0, 0, -1, 0, boxHeight),
+            );
+            page.drawImage(embeddedGrad, { x: 0, y: 0, width: boxWidth, height: boxHeight });
+            page.pushOperators(popGraphicsState());
+          }
+        }
+      }
+      if (doStroke && strokeRgba && strokeStyle) {
+        await emitPathCommands(
+          page,
+          cmds,
+          closed,
+          fillRule,
+          null,
+          strokeStyle,
+          opacity,
+          boxWidth,
+          boxHeight,
+        );
+      }
+      return;
+    }
+
+    const fillRgba = fillPaint && fillPaint.kind === 'solid' ? parseColor(fillPaint.color) : null;
+    const doFill = Boolean(fillRgba && fillRgba.a > 0);
     if (!doFill && !doStroke) return;
 
     const preOps: ReturnType<typeof pushGraphicsState>[] = [pushGraphicsState()];
@@ -529,7 +760,7 @@ export async function exportDocumentPdf(
           p.width / p.viewBox.width,
           p.height / p.viewBox.height,
         );
-        emitPathCommands(
+        await emitPathCommands(
           page,
           scaled,
           p.closed,
@@ -537,6 +768,8 @@ export async function exportDocumentPdf(
           p.fill,
           p.stroke,
           opacity,
+          p.width,
+          p.height,
         );
       }
       page.pushOperators(popGraphicsState());
@@ -547,7 +780,7 @@ export async function exportDocumentPdf(
       const s = node as ShapeNode;
       if (s.shape === 'line' ? (s.width > 0 || s.height > 0) : (s.width > 0 && s.height > 0)) {
         const cmds = shapeNodeToPathCommands(s);
-        emitPathCommands(
+        await emitPathCommands(
           page,
           cmds,
           s.shape !== 'line',
@@ -555,6 +788,8 @@ export async function exportDocumentPdf(
           s.fill,
           s.stroke,
           opacity,
+          s.width,
+          s.height,
         );
       }
       page.pushOperators(popGraphicsState());
@@ -623,7 +858,7 @@ export async function exportDocumentPdf(
             { kind: 'L', x: 0, y: imgNode.height },
             { kind: 'Z' },
           ];
-          emitPathCommands(
+          await emitPathCommands(
             page,
             rectCmds,
             true,
@@ -631,6 +866,8 @@ export async function exportDocumentPdf(
             null,
             imgNode.stroke,
             opacity,
+            imgNode.width,
+            imgNode.height,
           );
         }
       }
@@ -641,7 +878,17 @@ export async function exportDocumentPdf(
     const handler = registry.get(node.kind);
     const customCmds = handler?.computeLocalPath?.(node);
     if (customCmds && customCmds.length > 0) {
-      emitPathCommands(page, customCmds, true, 'nonzero', null, node.stroke, opacity);
+      await emitPathCommands(
+        page,
+        customCmds,
+        true,
+        'nonzero',
+        null,
+        node.stroke,
+        opacity,
+        node.width,
+        node.height,
+      );
     }
     page.pushOperators(popGraphicsState());
   };
