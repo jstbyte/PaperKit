@@ -19,6 +19,7 @@ import {
   rasterizeTextOverlay,
   resolveClearColorRgba,
 } from '../../core/render/overlay-raster.ts';
+import { rasterizeNodeShadow } from '../../core/render/shadow.ts';
 import type {
   ClearColorInput,
   OverlayPrimitive,
@@ -874,6 +875,45 @@ export class WebGPUBackend implements RenderBackend {
           enqueueNode(child, worldMat, opacity);
         }
         return;
+      }
+
+      if (node.shadow) {
+        const shRaster = rasterizeNodeShadow(
+          node,
+          this.assets!,
+          frame.viewport.zoom * frame.dpr,
+        );
+        if (shRaster) {
+          const shWorldMat = multiplyMat2D(
+            [
+              1,
+              0,
+              0,
+              1,
+              node.shadow.offsetX * frame.viewport.zoom * frame.dpr,
+              node.shadow.offsetY * frame.viewport.zoom * frame.dpr,
+            ],
+            worldMat,
+          );
+          pushImageQuad({
+            worldMat: shWorldMat,
+            rect: {
+              x: -shRaster.padLocal,
+              y: -shRaster.padLocal,
+              width: shRaster.logicalWidth,
+              height: shRaster.logicalHeight,
+            },
+            bitmap: shRaster.bitmap,
+            crop: { x: 0, y: 0, width: 1, height: 1 },
+            mask: null,
+            filters: [],
+            backgroundColor: null,
+            homography: null,
+            opacity,
+            blendMode: node.blendMode,
+            previewScale: frame.viewport.zoom * frame.dpr,
+          });
+        }
       }
 
       if (node.kind === 'image') {

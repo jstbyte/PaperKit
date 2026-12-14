@@ -19,6 +19,27 @@ import type {
   SelectionOverlayState,
 } from './types.ts';
 
+/** Compute a node's world-space AABB expanded by stroke half-width and drop-shadow extent. */
+export function computeNodePaddedAabb(node: SceneNode): Rect2D {
+  const aabb = getCachedNodeAabb(node);
+  const strokePad = (node.stroke?.width ?? 0) / 2;
+  const sh = node.shadow;
+  const blurPad = sh ? Math.max(0, sh.blur) * 1.5 : 0;
+  const padLeft = strokePad + (sh ? Math.max(0, blurPad - sh.offsetX) : 0);
+  const padRight = strokePad + (sh ? Math.max(0, blurPad + sh.offsetX) : 0);
+  const padTop = strokePad + (sh ? Math.max(0, blurPad - sh.offsetY) : 0);
+  const padBottom = strokePad + (sh ? Math.max(0, blurPad + sh.offsetY) : 0);
+  if (padLeft <= 0 && padRight <= 0 && padTop <= 0 && padBottom <= 0) {
+    return aabb;
+  }
+  return {
+    x: aabb.x - padLeft,
+    y: aabb.y - padTop,
+    width: aabb.width + padLeft + padRight,
+    height: aabb.height + padTop + padBottom,
+  };
+}
+
 /** Cull invisible or off-screen nodes against `visibleRect` using cached AABBs. */
 export function cullVisibleNodes(
   nodes: readonly SceneNode[],
@@ -27,17 +48,7 @@ export function cullVisibleNodes(
   const out: SceneNode[] = [];
   for (const node of nodes) {
     if (!node.visible) continue;
-    const aabb = getCachedNodeAabb(node);
-    const pad = (node.stroke?.width ?? 0) / 2;
-    const paddedAabb: Rect2D =
-      pad > 0
-        ? {
-            x: aabb.x - pad,
-            y: aabb.y - pad,
-            width: aabb.width + pad * 2,
-            height: aabb.height + pad * 2,
-          }
-        : aabb;
+    const paddedAabb = computeNodePaddedAabb(node);
     if (rectsIntersect(paddedAabb, visibleRect)) {
       out.push(node);
     }

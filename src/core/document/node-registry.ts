@@ -116,6 +116,18 @@ function scaleBaseFields<T extends SceneNode>(node: T, scale: number): T {
     width: node.width * scale,
     height: node.height * scale,
     stroke: scaleStroke(node.stroke, scale),
+    ...(node.shadow !== undefined
+      ? {
+          shadow: node.shadow
+            ? {
+                ...node.shadow,
+                offsetX: node.shadow.offsetX * scale,
+                offsetY: node.shadow.offsetY * scale,
+                blur: node.shadow.blur * scale,
+              }
+            : null,
+        }
+      : {}),
   };
 }
 

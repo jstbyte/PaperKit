@@ -134,6 +134,19 @@ function sanitizeBaseFields(raw: Record<string, unknown>) {
     raw.blendMode === 'overlay'
       ? raw.blendMode
       : 'normal';
+  const shadow = isRecord(raw.shadow) && typeof raw.shadow.color === 'string'
+    ? {
+        color: raw.shadow.color,
+        offsetX: asFinite(raw.shadow.offsetX, 0),
+        offsetY: asFinite(raw.shadow.offsetY, 0),
+        blur: Math.max(0, asFinite(raw.shadow.blur, 0)),
+        ...(typeof raw.shadow.opacity === 'number' && Number.isFinite(raw.shadow.opacity)
+          ? { opacity: clamp01(raw.shadow.opacity) }
+          : {}),
+      }
+    : raw.shadow === null
+      ? null
+      : undefined;
   return {
     id: raw.id as string,
     kind: raw.kind as string,
@@ -152,6 +165,7 @@ function sanitizeBaseFields(raw: Record<string, unknown>) {
     stroke: isRecord(raw.stroke) && typeof raw.stroke.color === 'string' && typeof raw.stroke.width === 'number'
       ? (raw.stroke as unknown as SceneNode['stroke'])
       : null,
+    ...(shadow !== undefined ? { shadow } : {}),
     meta: isRecord(raw.meta) ? raw.meta : undefined,
   } as const;
 }

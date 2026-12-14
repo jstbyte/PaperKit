@@ -16,6 +16,7 @@ import {
   deserializeDocument,
   serializeDocument,
 } from '../../src/core/document/codec.ts';
+import { cullVisibleNodes } from '../../src/core/render/viewport-host.ts';
 
 describe('DocumentStore DPI scaling & hooks', () => {
   it('scales pages, ImageNode, PathNode, GroupNode, and invokes registered DpiScaleHook', () => {
@@ -331,6 +332,65 @@ describe('DocumentCodec', () => {
     expect(scaledShape.width).toBe(200);
     expect(scaledShape.height).toBe(100);
     expect(scaledShape.fill).toEqual(linShape.fill);
+
+    store.dispose();
+  });
+
+  it('scales BaseNode.shadow on setDpi, round-trips via codec, and pads cullVisibleNodes by shadow extent', () => {
+    const assets = new AssetStore();
+    const store = new DocumentStore(assets, { initialDpi: 300 });
+    const node = createDefaultShapeNode('rect', {
+      id: 'shadow-node',
+      x: 200,
+      y: 200,
+      width: 50,
+      height: 50,
+      shadow: {
+        color: '#000000',
+        offsetX: 30,
+        offsetY: -20,
+        blur: 10,
+        opacity: 0.6,
+      },
+    });
+    store.addNodes([node]);
+
+    const restored = deserializeDocument(
+      JSON.parse(JSON.stringify(serializeDocument(store.state$.get()))),
+    );
+    expect(restored.nodes[0].shadow).toEqual(node.shadow);
+
+    store.setDpi(600);
+    const scaled = store.state$.get().nodes[0];
+    expect(scaled.shadow).toEqual({
+      color: '#000000',
+      offsetX: 60,
+      offsetY: -40,
+      blur: 20,
+      opacity: 0.6,
+    });
+
+    // Node placed to the left of viewport (x = -120.. -70), but its shadow extends +60 + blur*1.5 into [0..100]
+    const offscreenWithShadow = createDefaultShapeNode('rect', {
+      id: 'off-shadow',
+      x: -120,
+      y: 10,
+      width: 50,
+      height: 50,
+      shadow: { color: '#000000', offsetX: 80, offsetY: 0, blur: 10 },
+    });
+    const offscreenNoShadow = createDefaultShapeNode('rect', {
+      id: 'off-plain',
+      x: -120,
+      y: 10,
+      width: 50,
+      height: 50,
+    });
+    const visible = cullVisibleNodes(
+      [offscreenWithShadow, offscreenNoShadow],
+      { x: 0, y: 0, width: 100, height: 100 },
+    );
+    expect(visible.map((n) => n.id)).toEqual(['off-shadow']);
 
     store.dispose();
   });

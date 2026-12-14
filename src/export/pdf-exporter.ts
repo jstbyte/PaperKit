@@ -15,12 +15,14 @@ import {
   type ShapeNode,
   type StrokeStyle,
 } from '../core/document/types.ts';
-import { getCachedNodeAabb, rectsIntersect } from '../core/input/hit-test.ts';
+import { rectsIntersect } from '../core/input/hit-test.ts';
 import {
   evaluateGradientPaintRgba,
   normalizeGradientStops,
   type NormalizedGradientStop,
 } from '../core/render/gradient.ts';
+import { rasterizeNodeShadow } from '../core/render/shadow.ts';
+import { computeNodePaddedAabb } from '../core/render/viewport-host.ts';
 import { parseColor } from '../utils/color.ts';
 import { composeNodeMatrix, type Mat2D } from '../utils/matrix.ts';
 import { scalePathCommands, type PathCommand } from '../utils/path.ts';
@@ -738,12 +740,12 @@ export async function exportDocumentPdf(
     if (opacity <= 0) return;
 
     const m: Mat2D = composeNodeMatrix(node);
-    page.pushOperators(
-      pushGraphicsState(),
-      concatTransformationMatrix(m[0], m[1], m[2], m[3], m[4], m[5]),
-    );
 
     if (node.kind === 'group' && 'children' in node) {
+      page.pushOperators(
+        pushGraphicsState(),
+        concatTransformationMatrix(m[0], m[1], m[2], m[3], m[4], m[5]),
+      );
       const grp = node as GroupNode;
       for (const child of grp.children) {
         await emitNode(page, child, opacity);
@@ -751,6 +753,47 @@ export async function exportDocumentPdf(
       page.pushOperators(popGraphicsState());
       return;
     }
+
+    if (node.shadow) {
+      const shRaster = rasterizeNodeShadow(node, assets, 1);
+      const shData = (shRaster?.bitmap as unknown as { data?: Uint8Array })?.data;
+      if (shRaster && shData) {
+        const pngBytes = await encodeRgbaPng(
+          shRaster.bitmap.width,
+          shRaster.bitmap.height,
+          shData,
+        );
+        const embeddedShadow = await pdfDoc.embedPng(pngBytes);
+        page.pushOperators(
+          pushGraphicsState(),
+          concatTransformationMatrix(1, 0, 0, 1, node.shadow.offsetX, node.shadow.offsetY),
+          concatTransformationMatrix(m[0], m[1], m[2], m[3], m[4], m[5]),
+          concatTransformationMatrix(
+            1,
+            0,
+            0,
+            -1,
+            -shRaster.padLocal,
+            node.height + shRaster.padLocal,
+          ),
+        );
+        if (opacity < 0.999) {
+          page.pushOperators(setGraphicsState(getAlphaStateName(page, opacity)));
+        }
+        page.drawImage(embeddedShadow, {
+          x: 0,
+          y: 0,
+          width: shRaster.logicalWidth,
+          height: shRaster.logicalHeight,
+        });
+        page.pushOperators(popGraphicsState());
+      }
+    }
+
+    page.pushOperators(
+      pushGraphicsState(),
+      concatTransformationMatrix(m[0], m[1], m[2], m[3], m[4], m[5]),
+    );
 
     if (node.kind === 'path') {
       const p = node as PathNode;
@@ -936,17 +979,7 @@ export async function exportDocumentPdf(
     for (const node of doc.nodes) {
       if (!node.visible) continue;
       if (doc.surfaceMode === 'paged') {
-        const aabb = getCachedNodeAabb(node);
-        const pad = (node.stroke?.width ?? 0) / 2;
-        const padded =
-          pad > 0
-            ? {
-                x: aabb.x - pad,
-                y: aabb.y - pad,
-                width: aabb.width + pad * 2,
-                height: aabb.height + pad * 2,
-              }
-            : aabb;
+        const padded = computeNodePaddedAabb(node);
         if (!rectsIntersect(padded, pageRect)) continue;
       }
       await emitNode(page, node, 1);

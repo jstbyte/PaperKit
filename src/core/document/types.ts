@@ -53,6 +53,15 @@ export interface StrokeStyle {
   readonly dashOffset?: number;
 }
 
+/** Drop shadow style in canonical document pixels. */
+export interface DropShadowStyle {
+  readonly color: string;
+  readonly offsetX: number;
+  readonly offsetY: number;
+  readonly blur: number;
+  readonly opacity?: number;
+}
+
 /** Supported compositing blend modes. */
 export type BlendMode = 'normal' | 'multiply' | 'screen' | 'overlay';
 
@@ -112,6 +121,7 @@ export interface BaseNode {
   readonly opacity: number;
   readonly blendMode: BlendMode;
   readonly stroke: StrokeStyle | null;
+  readonly shadow?: DropShadowStyle | null;
   readonly meta?: Readonly<Record<string, unknown>>;
 }
 
@@ -249,6 +259,7 @@ export function createDefaultImageNode(
     opacity: overrides.opacity ?? 1,
     blendMode: overrides.blendMode ?? 'normal',
     stroke: overrides.stroke ?? null,
+    ...(overrides.shadow !== undefined ? { shadow: overrides.shadow } : {}),
     meta: overrides.meta,
     assetId,
     crop: overrides.crop ?? { x: 0, y: 0, width: 1, height: 1 },
@@ -282,6 +293,7 @@ export function createDefaultPathNode(
     opacity: overrides.opacity ?? 1,
     blendMode: overrides.blendMode ?? 'normal',
     stroke: overrides.stroke ?? { color: '#111827', width: 4 },
+    ...(overrides.shadow !== undefined ? { shadow: overrides.shadow } : {}),
     meta: overrides.meta,
     viewBox: overrides.viewBox ?? { width, height },
     commands,
@@ -317,6 +329,7 @@ export function createDefaultShapeNode(
         : shape === 'line'
           ? { color: '#111827', width: 4 }
           : null,
+    ...(overrides.shadow !== undefined ? { shadow: overrides.shadow } : {}),
     meta: overrides.meta,
     shape,
     cornerRadius: overrides.cornerRadius,

@@ -3,6 +3,7 @@ import {
   computeNodesBounds,
   shapeNodeToPathCommands,
   type DocumentState,
+  type DropShadowStyle,
   type GroupNode,
   type ImageNode,
   type PageSurface,
@@ -12,6 +13,7 @@ import {
   type ShapeNode,
 } from '../core/document/types.ts';
 import { normalizeGradientStops } from '../core/render/gradient.ts';
+import { parseColor } from '../utils/color.ts';
 import { composeNodeMatrix } from '../utils/matrix.ts';
 import { scalePathCommands, type PathCommand } from '../utils/path.ts';
 import { renderImageNodeToRgba } from './image-processor.ts';
@@ -150,6 +152,29 @@ function applyFillPaint2D(
   return true;
 }
 
+function applyShadow2D(
+  ctx: OffscreenCanvasRenderingContext2D,
+  shadow: DropShadowStyle | null | undefined,
+  exportScale: number,
+): void {
+  if (!shadow) return;
+  const parsed = parseColor(shadow.color);
+  const shOpacity = Math.min(1, Math.max(0, shadow.opacity ?? 1));
+  if (!parsed || parsed.a === 0 || shOpacity <= 0) return;
+  const alpha = (parsed.a / 255) * shOpacity;
+  ctx.shadowColor = `rgba(${parsed.r}, ${parsed.g}, ${parsed.b}, ${Number(alpha.toFixed(4))})`;
+  ctx.shadowOffsetX = shadow.offsetX * exportScale;
+  ctx.shadowOffsetY = shadow.offsetY * exportScale;
+  ctx.shadowBlur = Math.max(0, shadow.blur) * exportScale;
+}
+
+function clearShadow2D(ctx: OffscreenCanvasRenderingContext2D): void {
+  ctx.shadowColor = 'transparent';
+  ctx.shadowBlur = 0;
+  ctx.shadowOffsetX = 0;
+  ctx.shadowOffsetY = 0;
+}
+
 function drawNode2D(
   ctx: OffscreenCanvasRenderingContext2D,
   node: SceneNode,
@@ -214,13 +239,19 @@ function drawNode2D(
             const clamped = new Uint8ClampedArray(rgba.byteLength);
             clamped.set(rgba);
             sctx.putImageData(new ImageData(clamped, outW, outH), 0, 0);
+            ctx.save();
+            applyShadow2D(ctx, img.shadow, exportScale);
             ctx.drawImage(scratch, 0, 0, img.width, img.height);
+            ctx.restore();
           }
         }
       } else {
+        ctx.save();
+        applyShadow2D(ctx, img.shadow, exportScale);
         if (img.backgroundColor) {
           ctx.fillStyle = img.backgroundColor;
           ctx.fillRect(0, 0, img.width, img.height);
+          clearShadow2D(ctx);
         }
         const sx = Math.max(0, Math.round(img.crop.x * asset.width));
         const sy = Math.max(0, Math.round(img.crop.y * asset.height));
@@ -237,10 +268,14 @@ function drawNode2D(
           img.width,
           img.height,
         );
+        ctx.restore();
       }
     } else if (img.backgroundColor) {
+      ctx.save();
+      applyShadow2D(ctx, img.shadow, exportScale);
       ctx.fillStyle = img.backgroundColor;
       ctx.fillRect(0, 0, img.width, img.height);
+      ctx.restore();
     }
     if (img.stroke && img.stroke.width > 0) {
       applyStrokeStyle(ctx, img.stroke);
@@ -265,6 +300,7 @@ function drawNode2D(
       if (p.fill) {
         ctx.save();
         ctx.globalAlpha *= p.fill.opacity ?? 1;
+        applyShadow2D(ctx, p.shadow, exportScale);
         if (applyFillPaint2D(ctx, p.fill, p.width, p.height)) {
           ctx.fill(p.fillRule);
         }
@@ -273,6 +309,7 @@ function drawNode2D(
       if (p.stroke && p.stroke.width > 0) {
         ctx.save();
         ctx.globalAlpha *= p.stroke.opacity ?? 1;
+        if (!p.fill) applyShadow2D(ctx, p.shadow, exportScale);
         applyStrokeStyle(ctx, p.stroke);
         ctx.stroke();
         ctx.restore();
@@ -289,6 +326,7 @@ function drawNode2D(
     if (s.shape !== 'line' && s.fill) {
       ctx.save();
       ctx.globalAlpha *= s.fill.opacity ?? 1;
+      applyShadow2D(ctx, s.shadow, exportScale);
       if (applyFillPaint2D(ctx, s.fill, s.width, s.height)) {
         ctx.fill('nonzero');
       }
@@ -297,6 +335,7 @@ function drawNode2D(
     if (s.stroke && s.stroke.width > 0) {
       ctx.save();
       ctx.globalAlpha *= s.stroke.opacity ?? 1;
+      if (!s.fill || s.shape === 'line') applyShadow2D(ctx, s.shadow, exportScale);
       applyStrokeStyle(ctx, s.stroke);
       ctx.stroke();
       ctx.restore();

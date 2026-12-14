@@ -714,4 +714,132 @@ describe('headless Chromium GPU renderer parity', () => {
 
     engine.dispose();
   });
+
+  it('renders offset drop shadows behind ShapeNode and ImageNode in WebGL2 and WebGPU', async () => {
+    const engine = createPaperEngine([], {
+      document: { surfaceMode: 'infinite', initialPages: [] },
+    });
+    engine.viewport.setViewportSize(240, 140);
+    engine.viewport.setTransform(1, 0, 0);
+
+    const imgBmp = await createImageBitmap(
+      new ImageData(new Uint8ClampedArray([0, 0, 255, 255]), 1, 1),
+    );
+    const imgId = engine.assets.registerImage({ bitmap: imgBmp });
+
+    const rect = createDefaultShapeNode('rect', {
+      id: 'sh-rect',
+      x: 20,
+      y: 20,
+      width: 60,
+      height: 60,
+      fill: { kind: 'solid', color: '#2563eb' },
+      shadow: { color: '#ff0000', offsetX: 25, offsetY: 25, blur: 4, opacity: 1 },
+      stroke: null,
+    });
+    const img = createDefaultImageNode(imgId, {
+      id: 'sh-img',
+      x: 130,
+      y: 20,
+      width: 60,
+      height: 60,
+      shadow: { color: '#00ff00', offsetX: 20, offsetY: 20, blur: 4, opacity: 1 },
+    });
+    engine.doc.addNodes([rect, img], false);
+    engine.assets.release(imgId);
+
+    const assertShadowPixels = (readPixel: (x: number, y: number) => Uint8Array) => {
+      // Unshadowed top-left background stays white
+      const bg = readPixel(5, 5);
+      expect(bg[0]).toBeGreaterThan(240);
+      expect(bg[1]).toBeGreaterThan(240);
+      expect(bg[2]).toBeGreaterThan(240);
+
+      // Offset shadow region for rect at (92, 92) is red-tinted, while rect body at (45, 45) is blue
+      const rectShadow = readPixel(92, 92);
+      expect(rectShadow[0]).toBeGreaterThan(200);
+      expect(rectShadow[1]).toBeLessThan(80);
+      const rectBody = readPixel(45, 45);
+      expect(rectBody[2]).toBeGreaterThan(200);
+
+      // Offset shadow region for image at (198, 90) is green-tinted, while image body at (150, 45) is blue
+      const imgShadow = readPixel(198, 90);
+      expect(imgShadow[1]).toBeGreaterThan(200);
+      expect(imgShadow[0]).toBeLessThan(80);
+      const imgBody = readPixel(150, 45);
+      expect(imgBody[2]).toBeGreaterThan(200);
+    };
+
+    const glCanvas = document.createElement('canvas');
+    glCanvas.width = 240;
+    glCanvas.height = 140;
+    const glBackend = createWebGLBackend({ clearColor: '#ffffff' });
+    await engine.attachRenderer(glCanvas, glBackend, 1);
+    engine.renderNow();
+    const gl = glCanvas.getContext('webgl2')!;
+    assertShadowPixels((x, y) => {
+      const px = new Uint8Array(4);
+      gl.readPixels(x, 140 - 1 - y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      return px;
+    });
+
+    const gpuAdapter =
+      typeof navigator !== 'undefined' && navigator.gpu
+        ? await navigator.gpu.requestAdapter()
+        : null;
+    if (gpuAdapter) {
+      const gpuCanvas = document.createElement('canvas');
+      gpuCanvas.width = 240;
+      gpuCanvas.height = 140;
+      document.body.appendChild(gpuCanvas);
+      const origGetContext = gpuCanvas.getContext.bind(gpuCanvas);
+      let gpuContext: GPUCanvasContext | null = null;
+      let gpuDevice: GPUDevice | null = null;
+      gpuCanvas.getContext = ((type: string, ...args: unknown[]) => {
+        const ctx = origGetContext(type as '2d', ...(args as []));
+        if (type === 'webgpu' && ctx) {
+          const gctx = ctx as unknown as GPUCanvasContext;
+          const origConfigure = gctx.configure.bind(gctx);
+          gctx.configure = (cfg: GPUCanvasConfiguration) => {
+            gpuDevice = cfg.device;
+            origConfigure({
+              ...cfg,
+              usage: (cfg.usage ?? GPUTextureUsage.RENDER_ATTACHMENT) | GPUTextureUsage.COPY_SRC,
+            });
+          };
+          gpuContext = gctx;
+        }
+        return ctx;
+      }) as typeof gpuCanvas.getContext;
+
+      const gpuBackend = createWebGPUBackend({ sampleCount: 4, clearColor: '#ffffff' });
+      await engine.attachRenderer(gpuCanvas, gpuBackend, 1);
+      engine.renderNow();
+
+      const dev = gpuDevice!;
+      const tex = gpuContext!.getCurrentTexture();
+      const bytesPerRow = Math.ceil((240 * 4) / 256) * 256;
+      const readBuf = dev.createBuffer({
+        size: bytesPerRow * 140,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      });
+      const enc = dev.createCommandEncoder();
+      enc.copyTextureToBuffer({ texture: tex }, { buffer: readBuf, bytesPerRow }, { width: 240, height: 140 });
+      dev.queue.submit([enc.finish()]);
+      await readBuf.mapAsync(GPUMapMode.READ);
+      const gpuData = new Uint8Array(readBuf.getMappedRange());
+      const isBgra = navigator.gpu.getPreferredCanvasFormat() === 'bgra8unorm';
+      assertShadowPixels((x, y) => {
+        const off = y * bytesPerRow + x * 4;
+        return isBgra
+          ? new Uint8Array([gpuData[off + 2], gpuData[off + 1], gpuData[off], gpuData[off + 3]])
+          : new Uint8Array([gpuData[off], gpuData[off + 1], gpuData[off + 2], gpuData[off + 3]]);
+      });
+      readBuf.unmap();
+      readBuf.destroy();
+      gpuCanvas.remove();
+    }
+
+    engine.dispose();
+  });
 });

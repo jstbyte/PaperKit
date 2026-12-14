@@ -758,4 +758,90 @@ describe('exportDocumentPdf', () => {
       assets.clear();
     }
   });
+
+  it('exports BaseNode.shadow in Canvas 2D raster and PDF export', async () => {
+    const assets = new AssetStore();
+    const page = createDefaultPageSurface({ width: 200, height: 200, margin: 0, backgroundColor: '#ffffff' });
+    const shadowedRect = createDefaultShapeNode('rect', {
+      id: 'shadowed-rect',
+      x: 40,
+      y: 40,
+      width: 60,
+      height: 60,
+      fill: { kind: 'solid', color: '#2563eb' },
+      shadow: {
+        color: '#ff0000',
+        offsetX: 12,
+        offsetY: 16,
+        blur: 6,
+        opacity: 0.75,
+      },
+    });
+    const doc = createDefaultDocumentState({ pages: [page], nodes: [shadowedRect] });
+
+    const pdfBytes = await exportDocumentPdf(doc, assets, { useWorker: false });
+    const loaded = await PDFDocument.load(pdfBytes);
+    // Shadow layer embeds an XObject image behind the vector shape
+    const xObjects = loaded.getPage(0).node.Resources()?.lookup(PDFName.of('XObject'));
+    expect(xObjects).toBeDefined();
+
+    const origOffscreen = globalThis.OffscreenCanvas;
+    const shadowSnapshots: Array<{ color: string; blur: number; ox: number; oy: number }> = [];
+    class MockOffscreenCanvas {
+      width: number;
+      height: number;
+      constructor(w: number, h: number) {
+        this.width = w;
+        this.height = h;
+      }
+      getContext() {
+        const ctxObj = {
+          scale: vi.fn(),
+          translate: vi.fn(),
+          save: vi.fn(),
+          restore: vi.fn(),
+          transform: vi.fn(),
+          beginPath: vi.fn(),
+          moveTo: vi.fn(),
+          lineTo: vi.fn(),
+          quadraticCurveTo: vi.fn(),
+          bezierCurveTo: vi.fn(),
+          closePath: vi.fn(),
+          fill: vi.fn(() => {
+            if (ctxObj.shadowColor && ctxObj.shadowColor !== 'transparent') {
+              shadowSnapshots.push({
+                color: ctxObj.shadowColor,
+                blur: ctxObj.shadowBlur,
+                ox: ctxObj.shadowOffsetX,
+                oy: ctxObj.shadowOffsetY,
+              });
+            }
+          }),
+          stroke: vi.fn(),
+          fillRect: vi.fn(),
+          setLineDash: vi.fn(),
+          fillStyle: '',
+          globalAlpha: 1,
+          globalCompositeOperation: 'source-over',
+          shadowColor: 'transparent',
+          shadowBlur: 0,
+          shadowOffsetX: 0,
+          shadowOffsetY: 0,
+        };
+        return ctxObj;
+      }
+      convertToBlob = vi.fn(async () => new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' }));
+    }
+    globalThis.OffscreenCanvas = MockOffscreenCanvas as unknown as typeof OffscreenCanvas;
+    try {
+      await renderDocumentPageToRaster(doc, assets, { format: 'image/png', scale: 2 });
+      expect(shadowSnapshots).toHaveLength(1);
+      expect(shadowSnapshots[0].ox).toBe(24);
+      expect(shadowSnapshots[0].oy).toBe(32);
+      expect(shadowSnapshots[0].blur).toBe(12);
+    } finally {
+      globalThis.OffscreenCanvas = origOffscreen;
+      assets.clear();
+    }
+  });
 });
