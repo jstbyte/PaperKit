@@ -1,0 +1,251 @@
+import { describe, expect, it, vi } from 'vitest';
+import { createAutoBackend } from '../../src/index.ts';
+import { AssetStore } from '../../src/core/assets/asset-store.ts';
+import { NodeTypeRegistry } from '../../src/core/document/node-registry.ts';
+import {
+  createDefaultDocumentState,
+  createDefaultImageNode,
+  createDefaultPathNode,
+  createDefaultShapeNode,
+} from '../../src/core/document/types.ts';
+import type { RenderBackend, RenderFrame } from '../../src/core/render/types.ts';
+import { createWebGLBackend } from '../../src/renderers/webgl/index.ts';
+
+function createMockWebGL2Context() {
+  const listeners = new Map<string, Array<(ev: unknown) => void>>();
+  const deletedTextures: unknown[] = [];
+  const deletedBuffers: unknown[] = [];
+  const deletedPrograms: unknown[] = [];
+  const drawElementsCalls: number[] = [];
+
+  const gl = {
+    ARRAY_BUFFER: 0x8892,
+    ELEMENT_ARRAY_BUFFER: 0x8893,
+    STATIC_DRAW: 0x88e4,
+    FLOAT: 0x1406,
+    UNSIGNED_INT: 0x1405,
+    UNSIGNED_BYTE: 0x1401,
+    TRIANGLES: 0x0004,
+    TEXTURE_2D: 0x0de1,
+    TEXTURE0: 0x84c0,
+    TEXTURE1: 0x84c1,
+    TEXTURE2: 0x84c2,
+    RGBA: 0x1908,
+    RGBA8: 0x8058,
+    TEXTURE_MIN_FILTER: 0x2801,
+    TEXTURE_MAG_FILTER: 0x2800,
+    TEXTURE_WRAP_S: 0x2802,
+    TEXTURE_WRAP_T: 0x2803,
+    LINEAR: 0x2601,
+    CLAMP_TO_EDGE: 0x812f,
+    VERTEX_SHADER: 0x8b31,
+    FRAGMENT_SHADER: 0x8b30,
+    COMPILE_STATUS: 0x8b81,
+    LINK_STATUS: 0x8b82,
+    COLOR_BUFFER_BIT: 0x4000,
+    BLEND: 0x0be2,
+    ONE: 1,
+    ONE_MINUS_SRC_ALPHA: 0x0303,
+    DST_COLOR: 0x0306,
+    ONE_MINUS_SRC_COLOR: 0x0301,
+    FUNC_ADD: 0x8006,
+
+    createShader: vi.fn(() => ({})),
+    shaderSource: vi.fn(),
+    compileShader: vi.fn(),
+    getShaderParameter: vi.fn(() => true),
+    getShaderInfoLog: vi.fn(() => ''),
+    deleteShader: vi.fn(),
+    createProgram: vi.fn(() => ({})),
+    attachShader: vi.fn(),
+    linkProgram: vi.fn(),
+    getProgramParameter: vi.fn(() => true),
+    getProgramInfoLog: vi.fn(() => ''),
+    deleteProgram: vi.fn((p: unknown) => deletedPrograms.push(p)),
+    useProgram: vi.fn(),
+    getUniformLocation: vi.fn(() => ({})),
+    getAttribLocation: vi.fn(() => 0),
+    uniformMatrix4fv: vi.fn(),
+    uniform4f: vi.fn(),
+    uniform1i: vi.fn(),
+    createVertexArray: vi.fn(() => ({})),
+    bindVertexArray: vi.fn(),
+    deleteVertexArray: vi.fn(),
+    createBuffer: vi.fn(() => ({})),
+    bindBuffer: vi.fn(),
+    bufferData: vi.fn(),
+    deleteBuffer: vi.fn((b: unknown) => deletedBuffers.push(b)),
+    enableVertexAttribArray: vi.fn(),
+    vertexAttribPointer: vi.fn(),
+    createTexture: vi.fn(() => ({})),
+    activeTexture: vi.fn(),
+    bindTexture: vi.fn(),
+    texParameteri: vi.fn(),
+    texImage2D: vi.fn(),
+    pixelStorei: vi.fn(),
+    deleteTexture: vi.fn((t: unknown) => deletedTextures.push(t)),
+    viewport: vi.fn(),
+    clearColor: vi.fn(),
+    clear: vi.fn(),
+    enable: vi.fn(),
+    blendEquation: vi.fn(),
+    blendFuncSeparate: vi.fn(),
+    drawElements: vi.fn((_mode: number, count: number) => drawElementsCalls.push(count)),
+  };
+
+  const canvas = {
+    width: 800,
+    height: 600,
+    getContext: vi.fn((kind: string) => (kind === 'webgl2' ? gl : null)),
+    addEventListener: vi.fn((type: string, cb: (ev: unknown) => void) => {
+      const list = listeners.get(type) ?? [];
+      list.push(cb);
+      listeners.set(type, list);
+    }),
+    removeEventListener: vi.fn((type: string, cb: (ev: unknown) => void) => {
+      const list = listeners.get(type) ?? [];
+      listeners.set(
+        type,
+        list.filter((fn) => fn !== cb),
+      );
+    }),
+  } as unknown as HTMLCanvasElement;
+
+  const triggerLost = () => {
+    for (const cb of listeners.get('webglcontextlost') ?? []) {
+      cb({ preventDefault: vi.fn() });
+    }
+  };
+
+  return {
+    gl,
+    canvas,
+    deletedBuffers,
+    deletedPrograms,
+    deletedTextures,
+    drawElementsCalls,
+    triggerLost,
+  };
+}
+
+describe('createAutoBackend', () => {
+  it('selects webgpu when init succeeds and falls back to webgl when webgpu rejects (Review Focus #3)', async () => {
+    const canvas = {} as HTMLCanvasElement;
+    const gpuBackend: RenderBackend = {
+      kind: 'webgpu',
+      init: vi.fn(async () => {}),
+      renderFrame: vi.fn(),
+      invalidateNode: vi.fn(),
+      dispose: vi.fn(),
+    };
+    const glBackend: RenderBackend = {
+      kind: 'webgl',
+      init: vi.fn(async () => {}),
+      renderFrame: vi.fn(),
+      invalidateNode: vi.fn(),
+      dispose: vi.fn(),
+    };
+
+    const chosen1 = await createAutoBackend({
+      canvas,
+      webgpu: () => gpuBackend,
+      webgl: () => glBackend,
+    });
+    expect(chosen1).toBe(gpuBackend);
+    expect(glBackend.init).not.toHaveBeenCalled();
+
+    const failingGpu: RenderBackend = {
+      kind: 'webgpu',
+      init: vi.fn(async () => {
+        throw new Error('No WebGPU');
+      }),
+      renderFrame: vi.fn(),
+      invalidateNode: vi.fn(),
+      dispose: vi.fn(),
+    };
+
+    const chosen2 = await createAutoBackend({
+      canvas,
+      webgpu: () => failingGpu,
+      webgl: () => glBackend,
+    });
+    expect(chosen2).toBe(glBackend);
+    expect(failingGpu.dispose).toHaveBeenCalledTimes(1);
+    expect(glBackend.init).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('WebGLBackend', () => {
+  it('initializes WebGL2, renders image/vector/overlays, handles context loss, and disposes resources', async () => {
+    const mock = createMockWebGL2Context();
+    const assets = new AssetStore();
+    const registry = new NodeTypeRegistry();
+    const imgId = assets.registerImage({ bitmap: { width: 2, height: 2 } });
+    const maskId = assets.registerMask({
+      width: 2,
+      height: 2,
+      data: new Uint8Array([255, 255, 0, 0]),
+    });
+
+    const imgNode = createDefaultImageNode(imgId, {
+      id: 'i1',
+      mask: { assetId: maskId, feather: 0, inverted: true },
+    });
+    const rectNode = createDefaultShapeNode('rect', {
+      id: 's1',
+      stroke: { color: '#000000', width: 2 },
+    });
+    const pathNode = createDefaultPathNode(
+      [
+        { kind: 'M', x: 0, y: 0 },
+        { kind: 'L', x: 50, y: 50 },
+      ],
+      { id: 'p1', viewBox: { width: 50, height: 50 }, width: 50, height: 50 },
+    );
+
+    const doc = createDefaultDocumentState({
+      nodes: [imgNode, rectNode, pathNode],
+      selectedIds: ['s1'],
+    });
+
+    const backend = createWebGLBackend({ antialias: true });
+    const lostReasons: string[] = [];
+    backend.onDeviceLost?.((r) => lostReasons.push(r));
+
+    await backend.init(mock.canvas, assets, registry);
+
+    const frame: RenderFrame = {
+      doc,
+      visibleNodes: doc.nodes,
+      viewport: {
+        zoom: 1,
+        panX: 0,
+        panY: 0,
+        matrix: [1, 0, 0, 1, 0, 0],
+        inverse: [1, 0, 0, 1, 0, 0],
+      },
+      width: 800,
+      height: 600,
+      dpr: 1,
+      overlaysBefore: [
+        { kind: 'rect', space: 'canvas', rect: { x: 0, y: 0, width: 100, height: 100 }, fill: '#ffffff' },
+      ],
+      overlaysAfter: [
+        { kind: 'circle', space: 'screen', cx: 50, cy: 50, radius: 4, fill: '#2563eb' },
+      ],
+      marqueeRect: null,
+      selectionOverlay: { bounds: { x: 0, y: 0, width: 200, height: 200 }, rotationDeg: 0, nodeIds: ['s1'] },
+    };
+
+    backend.renderFrame(frame);
+    expect(mock.drawElementsCalls.length).toBeGreaterThan(0);
+
+    mock.triggerLost();
+    expect(lostReasons).toHaveLength(1);
+
+    backend.dispose();
+    expect(mock.deletedPrograms.length).toBeGreaterThanOrEqual(2);
+    expect(mock.deletedBuffers.length).toBeGreaterThan(0);
+    expect(mock.deletedTextures.length).toBeGreaterThan(0);
+  });
+});

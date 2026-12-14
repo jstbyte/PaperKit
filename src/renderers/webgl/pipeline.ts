@@ -1,0 +1,225 @@
+import type { BlendMode } from '../../core/document/types.ts';
+
+const SOLID_VS = `#version 300 es
+precision highp float;
+in vec2 a_pos;
+uniform mat4 u_mvp;
+void main() {
+  gl_Position = u_mvp * vec4(a_pos, 0.0, 1.0);
+}
+`;
+
+const SOLID_FS = `#version 300 es
+precision highp float;
+uniform vec4 u_color;
+out vec4 outColor;
+void main() {
+  outColor = u_color;
+}
+`;
+
+const IMAGE_VS = `#version 300 es
+precision highp float;
+in vec2 a_pos;
+uniform mat4 u_mvp;
+out vec2 v_uv;
+void main() {
+  gl_Position = u_mvp * vec4(a_pos, 0.0, 1.0);
+  v_uv = a_pos;
+}
+`;
+
+const IMAGE_FS = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform mat4 u_invH;
+uniform vec4 u_crop;
+uniform vec4 u_bgColor;
+uniform vec4 u_flags;
+uniform vec4 u_colorParams;
+uniform sampler2D u_image;
+uniform sampler2D u_lut;
+uniform sampler2D u_mask;
+out vec4 outColor;
+
+void main() {
+  vec2 uv = v_uv;
+  if (u_flags.w > 0.5) {
+    vec4 p = u_invH * vec4(uv.x, uv.y, 1.0, 1.0);
+    float w = abs(p.z) > 1e-6 ? p.z : 1.0;
+    uv = p.xy / w;
+  }
+
+  vec2 sampleUv = u_crop.xy + uv * u_crop.zw;
+  bool inBounds =
+    uv.x >= 0.0 && uv.x <= 1.0 &&
+    uv.y >= 0.0 && uv.y <= 1.0 &&
+    sampleUv.x >= 0.0 && sampleUv.x <= 1.0 &&
+    sampleUv.y >= 0.0 && sampleUv.y <= 1.0;
+
+  vec2 clampedUv = clamp(sampleUv, vec2(0.0), vec2(1.0));
+  vec4 texSample = texture(u_image, clampedUv);
+  float rLut = texture(u_lut, vec2((texSample.r * 255.0 + 0.5) / 256.0, 0.5)).r;
+  float gLut = texture(u_lut, vec2((texSample.g * 255.0 + 0.5) / 256.0, 0.5)).g;
+  float bLut = texture(u_lut, vec2((texSample.b * 255.0 + 0.5) / 256.0, 0.5)).b;
+
+  vec3 rgb = vec3(rLut, gLut, bLut);
+  float lum = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+  rgb = mix(vec3(lum), rgb, u_colorParams.x);
+
+  float maskRaw = texture(u_mask, clamp(uv, vec2(0.0), vec2(1.0))).r;
+  float maskAlpha = u_flags.y > 0.5 ? (1.0 - maskRaw) : maskRaw;
+  float opacity = u_flags.x;
+
+  if (!inBounds) {
+    if (u_flags.z > 0.5) {
+      outColor = u_bgColor * opacity;
+      return;
+    }
+    outColor = vec4(0.0);
+    return;
+  }
+
+  float fgAlpha = texSample.a * maskAlpha * opacity;
+  vec4 fg = vec4(rgb * fgAlpha, fgAlpha);
+  if (u_flags.z > 0.5) {
+    vec4 bg = u_bgColor * opacity;
+    outColor = fg + bg * (1.0 - fg.a);
+    return;
+  }
+  outColor = fg;
+}
+`;
+
+function compileShader(
+  gl: WebGL2RenderingContext,
+  type: number,
+  source: string,
+): WebGLShader {
+  const shader = gl.createShader(type);
+  if (!shader) throw new Error('Failed to create WebGL2 shader');
+  gl.shaderSource(shader, source);
+  gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    const log = gl.getShaderInfoLog(shader) || 'Unknown shader compile error';
+    gl.deleteShader(shader);
+    throw new Error(log);
+  }
+  return shader;
+}
+
+function linkProgram(
+  gl: WebGL2RenderingContext,
+  vsSrc: string,
+  fsSrc: string,
+): WebGLProgram {
+  const vs = compileShader(gl, gl.VERTEX_SHADER, vsSrc);
+  const fs = compileShader(gl, gl.FRAGMENT_SHADER, fsSrc);
+  const prog = gl.createProgram();
+  if (!prog) {
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    throw new Error('Failed to create WebGL2 program');
+  }
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  gl.linkProgram(prog);
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    const log = gl.getProgramInfoLog(prog) || 'Unknown program link error';
+    gl.deleteProgram(prog);
+    throw new Error(log);
+  }
+  return prog;
+}
+
+export interface SolidProgramInfo {
+  readonly program: WebGLProgram;
+  readonly aPos: number;
+  readonly uMvp: WebGLUniformLocation | null;
+  readonly uColor: WebGLUniformLocation | null;
+}
+
+export interface ImageProgramInfo {
+  readonly program: WebGLProgram;
+  readonly aPos: number;
+  readonly uMvp: WebGLUniformLocation | null;
+  readonly uInvH: WebGLUniformLocation | null;
+  readonly uCrop: WebGLUniformLocation | null;
+  readonly uBgColor: WebGLUniformLocation | null;
+  readonly uFlags: WebGLUniformLocation | null;
+  readonly uColorParams: WebGLUniformLocation | null;
+  readonly uImage: WebGLUniformLocation | null;
+  readonly uLut: WebGLUniformLocation | null;
+  readonly uMask: WebGLUniformLocation | null;
+}
+
+export interface WebGLProgramBundle {
+  readonly solid: SolidProgramInfo;
+  readonly image: ImageProgramInfo;
+}
+
+/** Compile and link solid vector + filtered image WebGL2 programs. */
+export function createWebGLPrograms(gl: WebGL2RenderingContext): WebGLProgramBundle {
+  const solidProg = linkProgram(gl, SOLID_VS, SOLID_FS);
+  const imageProg = linkProgram(gl, IMAGE_VS, IMAGE_FS);
+
+  return {
+    solid: {
+      program: solidProg,
+      aPos: gl.getAttribLocation(solidProg, 'a_pos'),
+      uMvp: gl.getUniformLocation(solidProg, 'u_mvp'),
+      uColor: gl.getUniformLocation(solidProg, 'u_color'),
+    },
+    image: {
+      program: imageProg,
+      aPos: gl.getAttribLocation(imageProg, 'a_pos'),
+      uMvp: gl.getUniformLocation(imageProg, 'u_mvp'),
+      uInvH: gl.getUniformLocation(imageProg, 'u_invH'),
+      uCrop: gl.getUniformLocation(imageProg, 'u_crop'),
+      uBgColor: gl.getUniformLocation(imageProg, 'u_bgColor'),
+      uFlags: gl.getUniformLocation(imageProg, 'u_flags'),
+      uColorParams: gl.getUniformLocation(imageProg, 'u_colorParams'),
+      uImage: gl.getUniformLocation(imageProg, 'u_image'),
+      uLut: gl.getUniformLocation(imageProg, 'u_lut'),
+      uMask: gl.getUniformLocation(imageProg, 'u_mask'),
+    },
+  };
+}
+
+/** Configure WebGL2 premultiplied blend state for `BlendMode`. */
+export function applyWebGLBlendMode(
+  gl: WebGL2RenderingContext,
+  mode: BlendMode,
+): void {
+  gl.enable(gl.BLEND);
+  gl.blendEquation(gl.FUNC_ADD);
+  switch (mode) {
+    case 'multiply':
+      gl.blendFuncSeparate(
+        gl.DST_COLOR,
+        gl.ONE_MINUS_SRC_ALPHA,
+        gl.ONE,
+        gl.ONE_MINUS_SRC_ALPHA,
+      );
+      break;
+    case 'screen':
+      gl.blendFuncSeparate(
+        gl.ONE,
+        gl.ONE_MINUS_SRC_COLOR,
+        gl.ONE,
+        gl.ONE_MINUS_SRC_ALPHA,
+      );
+      break;
+    case 'overlay':
+    case 'normal':
+      gl.blendFuncSeparate(
+        gl.ONE,
+        gl.ONE_MINUS_SRC_ALPHA,
+        gl.ONE,
+        gl.ONE_MINUS_SRC_ALPHA,
+      );
+      break;
+  }
+}
