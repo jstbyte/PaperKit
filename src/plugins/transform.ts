@@ -7,6 +7,7 @@ import type {
   SceneNode,
   ShapeNode,
   StrokeStyle,
+  TextNode,
 } from '../core/document/types.ts';
 
 function scaleGroupChildren(
@@ -76,6 +77,9 @@ export function transformPlugin(): PluginDefinition {
           }
           if (n.kind === 'shape') {
             return { ...(n as ShapeNode), fill };
+          }
+          if (n.kind === 'text') {
+            return { ...(n as TextNode), fill };
           }
           return n;
         });

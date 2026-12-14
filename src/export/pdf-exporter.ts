@@ -14,6 +14,7 @@ import {
   type SceneNode,
   type ShapeNode,
   type StrokeStyle,
+  type TextNode,
 } from '../core/document/types.ts';
 import { rectsIntersect } from '../core/input/hit-test.ts';
 import {
@@ -22,6 +23,7 @@ import {
   type NormalizedGradientStop,
 } from '../core/render/gradient.ts';
 import { rasterizeNodeShadow } from '../core/render/shadow.ts';
+import { layoutTextLines } from '../core/render/text-layout.ts';
 import { computeNodePaddedAabb } from '../core/render/viewport-host.ts';
 import { parseColor } from '../utils/color.ts';
 import { composeNodeMatrix, type Mat2D } from '../utils/matrix.ts';
@@ -277,6 +279,8 @@ export async function exportDocumentPdf(
     PDFName,
     PDFOperator,
     PDFOperatorNames,
+    StandardFonts,
+    TextRenderingMode,
     LineCapStyle,
     LineJoinStyle,
     pushGraphicsState,
@@ -299,6 +303,12 @@ export async function exportDocumentPdf(
     setLineJoin,
     setDashPattern,
     setGraphicsState,
+    beginText,
+    endText,
+    setFontAndSize,
+    setCharacterSpacing,
+    setTextRenderingMode,
+    showText,
   } = pdfLib;
 
   const registry = options.registry ?? new NodeTypeRegistry();
@@ -366,6 +376,50 @@ export async function exportDocumentPdf(
     string,
     Awaited<ReturnType<typeof pdfDoc.embedPng>>
   >();
+
+  const embeddedFontCache = new Map<
+    string,
+    { readonly font: Awaited<ReturnType<typeof pdfDoc.embedFont>>; readonly key: ReturnType<typeof PDFName.of> }
+  >();
+  let fontCounter = 1;
+  const resolveStandardFontId = (node: TextNode): PdfLibModule.StandardFonts => {
+    const fam = node.fontFamily.toLowerCase();
+    const bold =
+      node.fontWeight === 'bold' ||
+      (typeof node.fontWeight === 'number' && node.fontWeight >= 600);
+    const italic = node.fontStyle === 'italic';
+    if (fam.includes('mono') || fam.includes('courier') || fam.includes('code')) {
+      if (bold && italic) return StandardFonts.CourierBoldOblique;
+      if (bold) return StandardFonts.CourierBold;
+      if (italic) return StandardFonts.CourierOblique;
+      return StandardFonts.Courier;
+    }
+    if (fam.includes('serif') && !fam.includes('sans')) {
+      if (bold && italic) return StandardFonts.TimesRomanBoldItalic;
+      if (bold) return StandardFonts.TimesRomanBold;
+      if (italic) return StandardFonts.TimesRomanItalic;
+      return StandardFonts.TimesRoman;
+    }
+    if (bold && italic) return StandardFonts.HelveticaBoldOblique;
+    if (bold) return StandardFonts.HelveticaBold;
+    if (italic) return StandardFonts.HelveticaOblique;
+    return StandardFonts.Helvetica;
+  };
+  const getPageFont = async (
+    page: ReturnType<typeof pdfDoc.addPage>,
+    node: TextNode,
+  ) => {
+    const stdId = resolveStandardFontId(node);
+    let cached = embeddedFontCache.get(stdId);
+    if (!cached) {
+      const font = await pdfDoc.embedFont(stdId);
+      const key = PDFName.of(`PKF${fontCounter++}`);
+      cached = { font, key };
+      embeddedFontCache.set(stdId, cached);
+    }
+    page.node.setFontDictionary(cached.key, cached.font.ref);
+    return cached;
+  };
 
   let shadingCounter = 1;
   const buildPdfGradientFunction = (stops: readonly NormalizedGradientStop[]) => {
@@ -834,6 +888,112 @@ export async function exportDocumentPdf(
           s.width,
           s.height,
         );
+      }
+      page.pushOperators(popGraphicsState());
+      return;
+    }
+
+    if (node.kind === 'text') {
+      const t = node as TextNode;
+      if (t.text && t.width > 0 && t.height > 0) {
+        const { font, key: fontName } = await getPageFont(page, t);
+        const layout = layoutTextLines(t);
+        const fontSize = Math.max(1, t.fontSize);
+        const spacing = Number.isFinite(t.letterSpacing) ? t.letterSpacing : 0;
+        const topOffset = Math.max(0, (layout.lineHeightPx - fontSize) * 0.12);
+        const baselineOffset = topOffset + fontSize * 0.85;
+
+        const solidFill =
+          t.fill?.kind === 'solid'
+            ? parseColor(t.fill.color)
+            : t.fill && t.fill.stops.length > 0
+              ? parseColor(normalizeGradientStops(t.fill.stops)[0]?.cssColor)
+              : null;
+        const fillAlpha =
+          t.fill && solidFill
+            ? opacity * (solidFill.a / 255) * (t.fill.opacity ?? 1)
+            : 0;
+        const strokeRgba =
+          t.stroke && t.stroke.width > 0 ? parseColor(t.stroke.color) : null;
+        const strokeAlpha =
+          t.stroke && strokeRgba ? opacity * (strokeRgba.a / 255) * (t.stroke.opacity ?? 1) : 0;
+
+        const doFill = Boolean(t.fill && fillAlpha > 0);
+        const doStroke = Boolean(t.stroke && strokeAlpha > 0);
+        if (doFill || doStroke) {
+          let shadingName: ReturnType<typeof PDFName.of> | null = null;
+          if (t.fill && t.fill.kind !== 'solid') {
+            const norm = normalizeGradientStops(t.fill.stops);
+            if (norm.length >= 2) {
+              shadingName = registerPageShading(page, t.fill, norm, t.width, t.height);
+            }
+          }
+
+          for (let i = 0; i < layout.lines.length; i++) {
+            const line = layout.lines[i];
+            if (!line) continue;
+            const safeLine = line.replace(/[^\x20-\x7e]/g, '?');
+            let encoded;
+            try {
+              encoded = font.encodeText(safeLine);
+            } catch {
+              encoded = font.encodeText('?');
+            }
+            const measuredW =
+              font.widthOfTextAtSize(safeLine, fontSize) +
+              Math.max(0, safeLine.length - 1) * spacing;
+            const lineX =
+              t.align === 'center'
+                ? (t.width - measuredW) / 2
+                : t.align === 'right'
+                  ? t.width - measuredW
+                  : 0;
+            const baselineY = i * layout.lineHeightPx + baselineOffset;
+
+            const lineOps: ReturnType<typeof pushGraphicsState>[] = [
+              pushGraphicsState(),
+              concatTransformationMatrix(1, 0, 0, -1, lineX, baselineY),
+            ];
+            if ((doFill && fillAlpha < 0.999) || (doStroke && strokeAlpha < 0.999)) {
+              lineOps.push(
+                setGraphicsState(
+                  getAlphaStateName(page, doFill ? fillAlpha : 1, doStroke ? strokeAlpha : 1),
+                ),
+              );
+            }
+            if (doFill && solidFill && !shadingName) {
+              lineOps.push(
+                setFillingRgbColor(solidFill.r / 255, solidFill.g / 255, solidFill.b / 255),
+              );
+            }
+            if (doStroke && strokeRgba && t.stroke) {
+              lineOps.push(
+                setStrokingRgbColor(strokeRgba.r / 255, strokeRgba.g / 255, strokeRgba.b / 255),
+                setLineWidth(t.stroke.width),
+              );
+            }
+            lineOps.push(beginText(), setFontAndSize(fontName, fontSize));
+            if (Math.abs(spacing) > 1e-4) {
+              lineOps.push(setCharacterSpacing(spacing));
+            }
+            if (shadingName) {
+              lineOps.push(setTextRenderingMode(TextRenderingMode.Clip));
+            } else if (doFill && doStroke) {
+              lineOps.push(setTextRenderingMode(TextRenderingMode.FillAndOutline));
+            } else if (!doFill && doStroke) {
+              lineOps.push(setTextRenderingMode(TextRenderingMode.Outline));
+            }
+            lineOps.push(showText(encoded), endText());
+            if (shadingName) {
+              lineOps.push(
+                concatTransformationMatrix(1, 0, 0, -1, -lineX, baselineY),
+                PDFOperator.of(PDFOperatorNames.ShadingFill, [shadingName]),
+              );
+            }
+            lineOps.push(popGraphicsState());
+            page.pushOperators(...lineOps);
+          }
+        }
       }
       page.pushOperators(popGraphicsState());
       return;

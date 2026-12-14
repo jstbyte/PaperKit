@@ -17,6 +17,7 @@ import {
   penPlugin,
   shapesPlugin,
   snapPlugin,
+  textPlugin,
   transformPlugin,
   zoomPanPlugin,
 } from '../../src/plugins/index.ts';
@@ -458,6 +459,45 @@ describe('shapesPlugin, transformPlugin, and cropPlugin', () => {
     engine.commands.execute('edit.setCrop', 'img-1', { x: -0.25, y: -0.1, width: 1.5, height: 1.25 });
     const oob = engine.doc.state$.get().nodes.find((n) => n.id === 'img-1') as ImageNode;
     expect(oob.crop).toEqual({ x: -0.25, y: -0.1, width: 1.5, height: 1.25 });
+
+    engine.dispose();
+  });
+
+  it('textPlugin creates TextNode, edits text and styles, and supports node.setFill', () => {
+    const engine = createPaperEngine([textPlugin(), transformPlugin()]);
+    const txt = engine.commands.execute('text.create', {
+      text: 'Initial Copy',
+      x: 25,
+      y: 40,
+      width: 220,
+      fontSize: 32,
+      align: 'right',
+    });
+    expect(txt.kind).toBe('text');
+    expect(txt.text).toBe('Initial Copy');
+    expect(txt.align).toBe('right');
+
+    engine.commands.execute('text.setText', txt.id, 'Updated Copy');
+    engine.commands.execute('text.setStyle', txt.id, {
+      fontWeight: 'bold',
+      fontStyle: 'italic',
+      fontSize: 40,
+      letterSpacing: 3,
+      align: 'center',
+    });
+    engine.commands.execute('node.setFill', txt.id, { kind: 'solid', color: '#dc2626' });
+
+    const updated = engine.doc.state$.get().nodes[0];
+    if (updated.kind !== 'text' || !('fontSize' in updated)) {
+      throw new Error('expected TextNode');
+    }
+    expect(updated.text).toBe('Updated Copy');
+    expect(updated.fontWeight).toBe('bold');
+    expect(updated.fontStyle).toBe('italic');
+    expect(updated.fontSize).toBe(40);
+    expect(updated.letterSpacing).toBe(3);
+    expect(updated.align).toBe('center');
+    expect(updated.fill).toEqual({ kind: 'solid', color: '#dc2626' });
 
     engine.dispose();
   });

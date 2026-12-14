@@ -8,6 +8,7 @@ import {
   createDefaultPageSurface,
   createDefaultPathNode,
   createDefaultShapeNode,
+  createDefaultTextNode,
 } from '../../src/core/document/types.ts';
 import { exportDocumentPdf, exportDocumentRaster, importDocumentPdf } from '../../src/export/index.ts';
 import { computeHomography } from '../../src/utils/geo.ts';
@@ -1027,6 +1028,118 @@ describe('headless Chromium GPU renderer parity', () => {
       const gpuData = new Uint8Array(readBuf.getMappedRange());
       const isBgra = navigator.gpu.getPreferredCanvasFormat() === 'bgra8unorm';
       assertOverlayParity((x, y) => {
+        const off = y * bytesPerRow + x * 4;
+        return isBgra
+          ? new Uint8Array([gpuData[off + 2], gpuData[off + 1], gpuData[off], gpuData[off + 3]])
+          : new Uint8Array([gpuData[off], gpuData[off + 1], gpuData[off + 2], gpuData[off + 3]]);
+      });
+      readBuf.unmap();
+      readBuf.destroy();
+      gpuCanvas.remove();
+    }
+
+    engine.dispose();
+  });
+
+  it('renders TextNode glyphs cleanly in WebGL2 and WebGPU', async () => {
+    const engine = createPaperEngine([], {
+      document: { surfaceMode: 'infinite', initialPages: [] },
+    });
+    engine.viewport.setViewportSize(220, 100);
+    engine.viewport.setTransform(1, 0, 0);
+
+    const textNode = createDefaultTextNode('MMMM', {
+      id: 'gpu-text',
+      x: 10,
+      y: 20,
+      width: 200,
+      height: 60,
+      fontSize: 48,
+      fontWeight: 'bold',
+      fill: { kind: 'solid', color: '#dc2626' },
+    });
+    engine.doc.addNodes([textNode], false);
+
+    const assertTextRendered = (readPixel: (x: number, y: number) => Uint8Array) => {
+      // Background corner stays white
+      const bg = readPixel(2, 2);
+      expect(bg[0]).toBeGreaterThan(240);
+      expect(bg[1]).toBeGreaterThan(240);
+      expect(bg[2]).toBeGreaterThan(240);
+
+      // Scan text bounding box for red ink pixels
+      let redInkCount = 0;
+      for (let y = 20; y < 80; y += 2) {
+        for (let x = 10; x < 180; x += 2) {
+          const px = readPixel(x, y);
+          if (px[0] > 180 && px[1] < 100 && px[2] < 100) {
+            redInkCount++;
+          }
+        }
+      }
+      expect(redInkCount).toBeGreaterThan(20);
+    };
+
+    const glCanvas = document.createElement('canvas');
+    glCanvas.width = 220;
+    glCanvas.height = 100;
+    const glBackend = createWebGLBackend({ clearColor: '#ffffff' });
+    await engine.attachRenderer(glCanvas, glBackend, 1);
+    engine.renderNow();
+    const gl = glCanvas.getContext('webgl2')!;
+    assertTextRendered((x, y) => {
+      const px = new Uint8Array(4);
+      gl.readPixels(x, 100 - 1 - y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+      return px;
+    });
+
+    const gpuAdapter =
+      typeof navigator !== 'undefined' && navigator.gpu
+        ? await navigator.gpu.requestAdapter()
+        : null;
+    if (gpuAdapter) {
+      const gpuCanvas = document.createElement('canvas');
+      gpuCanvas.width = 220;
+      gpuCanvas.height = 100;
+      document.body.appendChild(gpuCanvas);
+      const origGetContext = gpuCanvas.getContext.bind(gpuCanvas);
+      let gpuContext: GPUCanvasContext | null = null;
+      let gpuDevice: GPUDevice | null = null;
+      gpuCanvas.getContext = ((type: string, ...args: unknown[]) => {
+        const ctx = origGetContext(type as '2d', ...(args as []));
+        if (type === 'webgpu' && ctx) {
+          const gctx = ctx as unknown as GPUCanvasContext;
+          const origConfigure = gctx.configure.bind(gctx);
+          gctx.configure = (cfg: GPUCanvasConfiguration) => {
+            gpuDevice = cfg.device;
+            origConfigure({
+              ...cfg,
+              usage: (cfg.usage ?? GPUTextureUsage.RENDER_ATTACHMENT) | GPUTextureUsage.COPY_SRC,
+            });
+          };
+          gpuContext = gctx;
+        }
+        return ctx;
+      }) as typeof gpuCanvas.getContext;
+
+      const gpuBackend = createWebGPUBackend({ sampleCount: 4, clearColor: '#ffffff' });
+      await engine.attachRenderer(gpuCanvas, gpuBackend, 1);
+      engine.renderNow();
+
+      const dev = gpuDevice!;
+      const tex = gpuContext!.getCurrentTexture();
+      const bytesPerRow = Math.ceil((220 * 4) / 256) * 256;
+      const readBuf = dev.createBuffer({
+        size: bytesPerRow * 100,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      });
+      const enc = dev.createCommandEncoder();
+      enc.copyTextureToBuffer({ texture: tex }, { buffer: readBuf, bytesPerRow }, { width: 220, height: 100 });
+      dev.queue.submit([enc.finish()]);
+      await readBuf.mapAsync(GPUMapMode.READ);
+      const gpuData = new Uint8Array(readBuf.getMappedRange());
+      const isBgra = navigator.gpu.getPreferredCanvasFormat() === 'bgra8unorm';
+      assertTextRendered((x, y) => {
         const off = y * bytesPerRow + x * 4;
         return isBgra
           ? new Uint8Array([gpuData[off + 2], gpuData[off + 1], gpuData[off], gpuData[off + 3]])

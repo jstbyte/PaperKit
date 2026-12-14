@@ -13,7 +13,9 @@ import {
   type PathNode,
   type SceneNode,
   type ShapeNode,
+  type TextNode,
 } from '../document/types.ts';
+import { rasterizeTextNode } from './text-layout.ts';
 
 /** Rasterized, blurred drop-shadow bitmap in local node coordinates. */
 export interface RasterizedNodeShadow {
@@ -213,7 +215,28 @@ function buildSilhouetteAlpha(
     return alpha;
   }
 
-  // Generic rectangular fallback (e.g., TextNode or custom nodes)
+  if (node.kind === 'text') {
+    const textRaster = rasterizeTextNode(node as TextNode, resScale);
+    const data = (textRaster?.bitmap as unknown as { data?: Uint8Array })?.data;
+    if (textRaster && data) {
+      const padPxX = Math.round(padLocal * resScale);
+      const padPxY = Math.round(padLocal * resScale);
+      const tw = textRaster.bitmap.width;
+      const th = textRaster.bitmap.height;
+      for (let ty = 0; ty < th; ty++) {
+        const dy = ty + padPxY;
+        if (dy < 0 || dy >= pxH) continue;
+        for (let tx = 0; tx < tw; tx++) {
+          const dx = tx + padPxX;
+          if (dx < 0 || dx >= pxW) continue;
+          alpha[dy * pxW + dx] = data[(ty * tw + tx) * 4 + 3] / 255;
+        }
+      }
+      return alpha;
+    }
+  }
+
+  // Generic rectangular fallback
   for (let py = 0; py < pxH; py++) {
     const ly = (py + 0.5) / resScale - padLocal;
     if (ly < 0 || ly > node.height) continue;
@@ -246,6 +269,10 @@ function buildShadowCacheKey(
     const img = node as ImageNode;
     const maskRev = img.mask ? (assets?.getMask(img.mask.assetId)?.revision ?? 0) : 0;
     return `${base}|${img.mask?.assetId ?? ''}:${maskRev}:${img.mask?.inverted ? 1 : 0}`;
+  }
+  if (node.kind === 'text') {
+    const t = node as TextNode;
+    return `${base}|${t.text}|${t.fontFamily}|${t.fontSize}|${t.fontWeight}|${t.fontStyle}|${t.lineHeight}|${t.letterSpacing}|${t.align}|${t.autoHeight ? 1 : 0}`;
   }
   return `${base}|${node.id}`;
 }

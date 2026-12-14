@@ -7,6 +7,7 @@ import {
 } from '../../utils/path.ts';
 import { getCachedNodeMesh, type TessellatedMesh } from '../../utils/tessellate.ts';
 import type { AssetId } from '../assets/types.ts';
+import { layoutTextLines } from '../render/text-layout.ts';
 import {
   isInteractiveNode,
   shapeNodeToPathCommands,
@@ -22,6 +23,7 @@ import {
   type SceneNode,
   type ShapeNode,
   type StrokeStyle,
+  type TextNode,
 } from './types.ts';
 
 /** Backend-agnostic render primitive emitted by `NodeTypeHandler.render`. */
@@ -269,6 +271,26 @@ const groupHandler: NodeTypeHandler<GroupNode> = {
     localPt.y <= node.height + tolerancePx,
 };
 
+const textHandler: NodeTypeHandler<TextNode> = {
+  kind: 'text',
+  scaleForDpi: (node, scale) => ({
+    ...node,
+    fontSize: node.fontSize * scale,
+    letterSpacing: node.letterSpacing * scale,
+  }),
+  hitTest: (node, localPt, tolerancePx) => {
+    const effectiveHeight = node.autoHeight
+      ? Math.max(node.height, layoutTextLines(node).contentHeightPx)
+      : node.height;
+    return (
+      localPt.x >= -tolerancePx &&
+      localPt.y >= -tolerancePx &&
+      localPt.x <= node.width + tolerancePx &&
+      localPt.y <= effectiveHeight + tolerancePx
+    );
+  },
+};
+
 /**
  * Registry of built-in and consumer-defined `SceneNode` handlers for asset
  * collection, DPI scaling, hit-testing, and backend-agnostic rendering.
@@ -280,6 +302,7 @@ export class NodeTypeRegistry {
     this.register(imageHandler);
     this.register(pathHandler);
     this.register(shapeHandler);
+    this.register(textHandler);
     this.register(groupHandler);
   }
 

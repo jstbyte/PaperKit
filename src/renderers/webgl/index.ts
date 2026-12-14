@@ -14,6 +14,7 @@ import {
   type PathNode,
   type SceneNode,
   type ShapeNode,
+  type TextNode,
 } from '../../core/document/types.ts';
 import {
   buildGradientRampRgba,
@@ -29,6 +30,7 @@ import {
   resolveClearColorRgba,
 } from '../../core/render/overlay-raster.ts';
 import { rasterizeNodeShadow } from '../../core/render/shadow.ts';
+import { rasterizeTextNode } from '../../core/render/text-layout.ts';
 import type {
   ClearColorInput,
   OverlayPrimitive,
@@ -1285,6 +1287,33 @@ export class WebGLBackend implements RenderBackend {
             opacity * (vectorNode.stroke.opacity ?? 1),
             vectorNode.blendMode,
           );
+        }
+        return;
+      }
+
+      if (node.kind === 'text') {
+        const textNode = node as TextNode;
+        const scale = frame.viewport.zoom * frame.dpr;
+        const raster = rasterizeTextNode(textNode, scale);
+        if (raster) {
+          drawImageQuad({
+            worldMat,
+            rect: {
+              x: 0,
+              y: 0,
+              width: raster.logicalWidth,
+              height: raster.logicalHeight,
+            },
+            bitmap: raster.bitmap,
+            crop: { x: 0, y: 0, width: 1, height: 1 },
+            mask: null,
+            filters: [],
+            backgroundColor: null,
+            homography: null,
+            opacity,
+            blendMode: textNode.blendMode,
+            previewScale: scale,
+          });
         }
         return;
       }

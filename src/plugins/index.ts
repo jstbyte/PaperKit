@@ -10,3 +10,4 @@ export * from './pen.ts';
 export * from './shapes.ts';
 export * from './transform.ts';
 export * from './crop.ts';
+export * from './text.ts';

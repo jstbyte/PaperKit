@@ -1,6 +1,6 @@
 # Plugins Reference
 
-All 12 core plugins are headless and tree-shakeable. Import them together from `paperkit/plugins` or individually from `paperkit/plugins/<name>`.
+All 13 core plugins are headless and tree-shakeable. Import them together from `paperkit/plugins` or individually from `paperkit/plugins/<name>`.
 
 ---
 
@@ -136,3 +136,13 @@ Non-destructive image cropping (preserving out-of-bounds `CropRect` offsets) and
 - **Commands:**
   - `'edit.setCrop'(nodeId: string, crop: CropRect): void`
   - `'edit.warpPerspective'(nodeId: string, dstCorners: readonly [Point2D, Point2D, Point2D, Point2D]): void`
+
+---
+
+## `textPlugin()` (`paperkit/plugins/text`)
+Creates and edits wrapped, styled `TextNode` layers in canonical document pixels.
+
+- **Commands:**
+  - `'text.create'(options?: CreateTextOptions): TextNode`
+  - `'text.setText'(id: string, text: string): void`
+  - `'text.setStyle'(id: string, style: UpdateTextStyleOptions): void`

@@ -158,6 +158,21 @@ export interface ShapeNode extends BaseNode {
   readonly fill: Paint | null;
 }
 
+/** First-class wrapped & styled text scene node in canonical document pixels. */
+export interface TextNode extends BaseNode {
+  readonly kind: 'text';
+  readonly text: string;
+  readonly fontFamily: string;
+  readonly fontSize: number;
+  readonly fontWeight: 'normal' | 'bold' | number;
+  readonly fontStyle: 'normal' | 'italic';
+  readonly lineHeight: number;
+  readonly letterSpacing: number;
+  readonly align: 'left' | 'center' | 'right';
+  readonly fill: Paint | null;
+  readonly autoHeight?: boolean;
+}
+
 /** Atomic hierarchical group node. */
 export interface GroupNode extends BaseNode {
   readonly kind: 'group';
@@ -171,7 +186,13 @@ export interface CustomNode extends BaseNode {
 }
 
 /** Union of built-in and extensible custom scene nodes. */
-export type SceneNode = ImageNode | PathNode | ShapeNode | GroupNode | CustomNode;
+export type SceneNode =
+  | ImageNode
+  | PathNode
+  | ShapeNode
+  | TextNode
+  | GroupNode
+  | CustomNode;
 
 /** Physical page / artboard surface in canonical document pixels. */
 export interface PageSurface {
@@ -340,6 +361,47 @@ export function createDefaultShapeNode(
         : shape === 'line'
           ? null
           : { kind: 'solid', color: '#3b82f6' },
+  };
+}
+
+/** Create a `TextNode` with sensible defaults in canonical document pixels. */
+export function createDefaultTextNode(
+  text: string = 'Text',
+  overrides: Partial<Omit<TextNode, 'kind'>> = {},
+): TextNode {
+  const fontSize = Math.max(1, overrides.fontSize ?? 48);
+  const lineHeight = Math.max(0.5, overrides.lineHeight ?? 1.25);
+  return {
+    id: overrides.id ?? nextId('text'),
+    kind: 'text',
+    name: overrides.name ?? 'Text',
+    visible: overrides.visible ?? true,
+    locked: overrides.locked ?? false,
+    x: overrides.x ?? 0,
+    y: overrides.y ?? 0,
+    width: overrides.width ?? 400,
+    height: overrides.height ?? Math.ceil(fontSize * lineHeight),
+    rotationDeg: overrides.rotationDeg ?? 0,
+    flipX: overrides.flipX ?? false,
+    flipY: overrides.flipY ?? false,
+    opacity: overrides.opacity ?? 1,
+    blendMode: overrides.blendMode ?? 'normal',
+    stroke: overrides.stroke ?? null,
+    ...(overrides.shadow !== undefined ? { shadow: overrides.shadow } : {}),
+    meta: overrides.meta,
+    text: overrides.text ?? text,
+    fontFamily: overrides.fontFamily ?? 'sans-serif',
+    fontSize,
+    fontWeight: overrides.fontWeight ?? 'normal',
+    fontStyle: overrides.fontStyle ?? 'normal',
+    lineHeight,
+    letterSpacing: overrides.letterSpacing ?? 0,
+    align: overrides.align ?? 'left',
+    fill:
+      overrides.fill !== undefined
+        ? overrides.fill
+        : { kind: 'solid', color: '#111827' },
+    ...(overrides.autoHeight !== undefined ? { autoHeight: overrides.autoHeight } : {}),
   };
 }
 

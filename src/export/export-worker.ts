@@ -11,8 +11,10 @@ import {
   type PathNode,
   type SceneNode,
   type ShapeNode,
+  type TextNode,
 } from '../core/document/types.ts';
 import { normalizeGradientStops } from '../core/render/gradient.ts';
+import { drawTextNode2D } from '../core/render/text-layout.ts';
 import { parseColor } from '../utils/color.ts';
 import { composeNodeMatrix } from '../utils/matrix.ts';
 import { scalePathCommands, type PathCommand } from '../utils/path.ts';
@@ -340,6 +342,23 @@ function drawNode2D(
       ctx.stroke();
       ctx.restore();
     }
+    ctx.restore();
+    return;
+  }
+
+  if (node.kind === 'text') {
+    const t = node as TextNode;
+    ctx.save();
+    applyShadow2D(ctx, t.shadow, exportScale);
+    if (t.fill) {
+      ctx.globalAlpha *= t.fill.opacity ?? 1;
+      if (applyFillPaint2D(ctx, t.fill, t.width, t.height)) {
+        drawTextNode2D(ctx, t, ctx.fillStyle as string | CanvasGradient);
+      }
+    } else {
+      drawTextNode2D(ctx, t);
+    }
+    ctx.restore();
     ctx.restore();
     return;
   }

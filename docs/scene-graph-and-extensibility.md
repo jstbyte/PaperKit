@@ -2,16 +2,17 @@
 
 ## Built-in `SceneNode` Types
 
-Every node extends `BaseNode` (`id`, `kind`, `name`, `visible`, `locked`, `x`, `y`, `width`, `height`, `rotationDeg`, `flipX`, `flipY`, `opacity`, `blendMode`, `stroke`, `meta`):
+Every node extends `BaseNode` (`id`, `kind`, `name`, `visible`, `locked`, `x`, `y`, `width`, `height`, `rotationDeg`, `flipX`, `flipY`, `opacity`, `blendMode`, `stroke`, `shadow`, `meta`):
 
 - **`ImageNode` (`kind: 'image'`):** References `assetId` in `AssetStore`, normalized `crop` (supporting out-of-bounds padding), optional `homography` (`HomographyMatrix`), `backgroundColor`, `mask` (`{ assetId, feather, inverted }`), and `filters: readonly FilterEffect[]`.
-- **`PathNode` (`kind: 'path'`):** Unscaled `viewBox` + `commands: readonly PathCommand[]` (`M`, `L`, `Q`, `C`, `Z`), `closed`, `fillRule` (`'nonzero' | 'evenodd'`), `fill`, `stroke`. Resizing updates `width`/`height` non-destructively while keeping `stroke.width` in canonical pixels.
-- **`ShapeNode` (`kind: 'shape'`):** `shape: 'rect' | 'ellipse' | 'polygon' | 'line'`, optional `cornerRadius` (for `'rect'`) and `sides` (for `'polygon'`), `fill`, `stroke`.
+- **`PathNode` (`kind: 'path'`):** Unscaled `viewBox` + `commands: readonly PathCommand[]` (`M`, `L`, `Q`, `C`, `Z`), `closed`, `fillRule` (`'nonzero' | 'evenodd'`), `fill` (`Paint`: `'solid'`, `'linear-gradient'`, `'radial-gradient'`), `stroke`. Resizing updates `width`/`height` non-destructively while keeping `stroke.width` in canonical pixels.
+- **`ShapeNode` (`kind: 'shape'`):** `shape: 'rect' | 'ellipse' | 'polygon' | 'line'`, optional `cornerRadius` (for `'rect'`) and `sides` (for `'polygon'`), `fill` (`Paint`), `stroke`.
+- **`TextNode` (`kind: 'text'`):** Wrapped, styled text box in canonical document pixels (`text`, `fontFamily`, `fontSize`, `fontWeight`, `fontStyle`, `lineHeight`, `letterSpacing`, `align`, `fill`, `autoHeight?`). `DocumentStore.setDpi` scales `fontSize` and `letterSpacing` proportionally alongside `BaseNode.shadow` (`offsetX`, `offsetY`, `blur`).
 - **`GroupNode` (`kind: 'group'`):** Atomic group containing `children: readonly SceneNode[]` in group-local `[0..width, 0..height]` coordinates.
 - **`CustomNode`:** Extensible node descriptor `{ kind: string; data: Readonly<Record<string, unknown>> }`.
 
 Helper factories in `paperkit/core`:
-`createDefaultPageSurface`, `createDefaultDocumentState`, `createDefaultImageNode`, `createDefaultPathNode`, `createDefaultShapeNode`, `shapeNodeToPathCommands`, `isInteractiveNode`, `getInteractiveSelectedNodes`, `computeNodesBounds`.
+`createDefaultPageSurface`, `createDefaultDocumentState`, `createDefaultImageNode`, `createDefaultPathNode`, `createDefaultShapeNode`, `createDefaultTextNode`, `shapeNodeToPathCommands`, `layoutTextLines`, `isInteractiveNode`, `getInteractiveSelectedNodes`, `computeNodesBounds`.
 
 ---
 

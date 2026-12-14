@@ -118,6 +118,10 @@
       "types": "./dist/plugins/crop.d.ts",
       "import": "./dist/plugins/crop.js"
     },
+    "./plugins/text": {
+      "types": "./dist/plugins/text.d.ts",
+      "import": "./dist/plugins/text.js"
+    },
     "./export": {
       "types": "./dist/export/index.d.ts",
       "import": "./dist/export/index.js"

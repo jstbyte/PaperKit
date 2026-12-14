@@ -7,6 +7,7 @@ import {
   createDefaultPageSurface,
   createDefaultPathNode,
   createDefaultShapeNode,
+  createDefaultTextNode,
   type GroupNode,
 } from '../../src/core/document/types.ts';
 import { computeHomography } from '../../src/utils/geo.ts';
@@ -839,6 +840,71 @@ describe('exportDocumentPdf', () => {
       expect(shadowSnapshots[0].ox).toBe(24);
       expect(shadowSnapshots[0].oy).toBe(32);
       expect(shadowSnapshots[0].blur).toBe(12);
+    } finally {
+      globalThis.OffscreenCanvas = origOffscreen;
+      assets.clear();
+    }
+  });
+
+  it('exports TextNode via native PDF BT/Tj/ET operators and Canvas 2D fillText', async () => {
+    const assets = new AssetStore();
+    const page = createDefaultPageSurface({ width: 400, height: 200, margin: 0, backgroundColor: '#ffffff' });
+    const txt = createDefaultTextNode('Hello PaperKit\nSecond Line', {
+      id: 'pdf-txt',
+      x: 20,
+      y: 30,
+      width: 260,
+      height: 120,
+      fontSize: 36,
+      fontWeight: 'bold',
+      fontStyle: 'italic',
+      align: 'center',
+      fill: { kind: 'solid', color: '#1d4ed8' },
+    });
+    const doc = createDefaultDocumentState({ pages: [page], nodes: [txt] });
+
+    const pdfBytes = await exportDocumentPdf(doc, assets, { useWorker: false });
+    const loaded = await PDFDocument.load(pdfBytes);
+    const streamText = readPageContentText(loaded, 0);
+    expect(streamText).toMatch(/BT[\s\S]*Tj[\s\S]*ET/);
+    expect(streamText).not.toContain('NaN');
+
+    const origOffscreen = globalThis.OffscreenCanvas;
+    const drawnTexts: string[] = [];
+    class MockOffscreenCanvas {
+      width: number;
+      height: number;
+      constructor(w: number, h: number) {
+        this.width = w;
+        this.height = h;
+      }
+      getContext() {
+        return {
+          scale: vi.fn(),
+          translate: vi.fn(),
+          save: vi.fn(),
+          restore: vi.fn(),
+          transform: vi.fn(),
+          fillRect: vi.fn(),
+          measureText: vi.fn((s: string) => ({ width: s.length * 16 })),
+          fillText: vi.fn((s: string) => {
+            drawnTexts.push(s);
+          }),
+          strokeText: vi.fn(),
+          fillStyle: '',
+          font: '',
+          textAlign: 'left',
+          textBaseline: 'top',
+          globalAlpha: 1,
+          globalCompositeOperation: 'source-over',
+        };
+      }
+      convertToBlob = vi.fn(async () => new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' }));
+    }
+    globalThis.OffscreenCanvas = MockOffscreenCanvas as unknown as typeof OffscreenCanvas;
+    try {
+      await renderDocumentPageToRaster(doc, assets, { format: 'image/png' });
+      expect(drawnTexts).toEqual(['Hello PaperKit', 'Second Line']);
     } finally {
       globalThis.OffscreenCanvas = origOffscreen;
       assets.clear();

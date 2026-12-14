@@ -269,6 +269,31 @@ function hydrateNodeRecursive(
     };
   }
 
+  if (kind === 'text') {
+    const fontWeight =
+      raw.fontWeight === 'bold' ||
+      (typeof raw.fontWeight === 'number' && Number.isFinite(raw.fontWeight))
+        ? raw.fontWeight
+        : 'normal';
+    const fontStyle = raw.fontStyle === 'italic' ? 'italic' : 'normal';
+    const align =
+      raw.align === 'center' || raw.align === 'right' ? raw.align : 'left';
+    return {
+      ...base,
+      kind: 'text',
+      text: typeof raw.text === 'string' ? raw.text : '',
+      fontFamily: typeof raw.fontFamily === 'string' && raw.fontFamily ? raw.fontFamily : 'sans-serif',
+      fontSize: Math.max(1, asFinite(raw.fontSize, 48)),
+      fontWeight,
+      fontStyle,
+      lineHeight: Math.max(0.5, asFinite(raw.lineHeight, 1.25)),
+      letterSpacing: asFinite(raw.letterSpacing, 0),
+      align,
+      fill: sanitizePaint(raw.fill),
+      ...(typeof raw.autoHeight === 'boolean' ? { autoHeight: raw.autoHeight } : {}),
+    };
+  }
+
   if (registry.has(kind) || isRecord(raw.data)) {
     const customNode: CustomNode = {
       ...base,

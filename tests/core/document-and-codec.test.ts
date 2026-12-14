@@ -6,16 +6,20 @@ import {
   createDefaultPageSurface,
   createDefaultPathNode,
   createDefaultShapeNode,
+  createDefaultTextNode,
   type GroupNode,
   type ImageNode,
   type PathNode,
   type SceneNode,
+  type TextNode,
 } from '../../src/core/document/types.ts';
 import { DocumentStore } from '../../src/core/document/document-store.ts';
 import {
   deserializeDocument,
   serializeDocument,
 } from '../../src/core/document/codec.ts';
+import { hitTestNodes } from '../../src/core/input/hit-test.ts';
+import { layoutTextLines } from '../../src/core/render/text-layout.ts';
 import { cullVisibleNodes } from '../../src/core/render/viewport-host.ts';
 
 describe('DocumentStore DPI scaling & hooks', () => {
@@ -391,6 +395,57 @@ describe('DocumentCodec', () => {
       { x: 0, y: 0, width: 100, height: 100 },
     );
     expect(visible.map((n) => n.id)).toEqual(['off-shadow']);
+
+    store.dispose();
+  });
+
+  it('scales TextNode fontSize/letterSpacing on setDpi, wraps text deterministically, hit-tests, and round-trips via codec', () => {
+    const assets = new AssetStore();
+    const store = new DocumentStore(assets, { initialDpi: 300 });
+    const textNode = createDefaultTextNode('Hello world\nSupercalifragilisticexpialidocious', {
+      id: 'txt-1',
+      x: 20,
+      y: 30,
+      width: 200,
+      height: 120,
+      fontSize: 24,
+      letterSpacing: 2,
+      lineHeight: 1.5,
+      align: 'center',
+      fontWeight: 'bold',
+      fontStyle: 'italic',
+      fill: { kind: 'solid', color: '#111827' },
+    });
+    store.addNodes([textNode]);
+
+    const layout = layoutTextLines(textNode);
+    expect(layout.lines.length).toBeGreaterThanOrEqual(3);
+    expect(layout.lines[0]).toBe('Hello world');
+    expect(layout.lineHeightPx).toBeCloseTo(36, 4);
+    expect(layout.contentHeightPx).toBeCloseTo(layout.lines.length * 36, 4);
+
+    // Hit-testing succeeds inside TextNode bounds and misses outside
+    const registry = new NodeTypeRegistry();
+    expect(hitTestNodes([textNode], [], { x: 50, y: 60 }, 1, {}, registry)).toEqual({
+      kind: 'body',
+      nodeId: 'txt-1',
+    });
+    expect(hitTestNodes([textNode], [], { x: 300, y: 60 }, 1, {}, registry)).toEqual({
+      kind: 'none',
+    });
+
+    // Codec round-trip
+    const restored = deserializeDocument(
+      JSON.parse(JSON.stringify(serializeDocument(store.state$.get()))),
+    );
+    expect(restored.nodes[0]).toEqual(textNode);
+
+    // DPI scaling scales fontSize and letterSpacing proportionally
+    store.setDpi(600);
+    const scaled = store.state$.get().nodes[0] as TextNode;
+    expect(scaled.fontSize).toBe(48);
+    expect(scaled.letterSpacing).toBe(4);
+    expect(scaled.lineHeight).toBe(1.5);
 
     store.dispose();
   });

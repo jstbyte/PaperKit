@@ -7,6 +7,7 @@ import {
   createDefaultPageSurface,
   createDefaultPathNode,
   createDefaultShapeNode,
+  createDefaultTextNode,
   type GroupNode,
 } from '../../src/core/document/types.ts';
 import { pxToPt } from '../../src/utils/units.ts';
@@ -462,5 +463,71 @@ describe('PDF compression and lossless round-trip', () => {
       globalThis.OffscreenCanvas = origOffscreen;
       exportAssets.clear();
     }
+  });
+
+  it('losslessly round-trips TextNode, DropShadowStyle, and gradient Paint when embedMetadata is true', async () => {
+    const assets = new AssetStore();
+    const gradShape = createDefaultShapeNode('rect', {
+      id: 'rt-grad',
+      x: 20,
+      y: 20,
+      width: 120,
+      height: 80,
+      fill: {
+        kind: 'linear-gradient',
+        x0: 0,
+        y0: 0,
+        x1: 1,
+        y1: 1,
+        stops: [
+          { offset: 0, color: '#ef4444' },
+          { offset: 1, color: '#3b82f6' },
+        ],
+      },
+      shadow: { color: '#000000', offsetX: 8, offsetY: 12, blur: 6, opacity: 0.4 },
+    });
+    const textNode = createDefaultTextNode('Rich Authoring PDF', {
+      id: 'rt-text',
+      x: 30,
+      y: 130,
+      width: 240,
+      height: 80,
+      fontSize: 42,
+      fontWeight: 'bold',
+      fontStyle: 'italic',
+      letterSpacing: 1.5,
+      align: 'center',
+      fill: {
+        kind: 'radial-gradient',
+        cx: 0.5,
+        cy: 0.5,
+        r: 0.6,
+        stops: [
+          { offset: 0, color: '#111827' },
+          { offset: 1, color: '#4f46e5' },
+        ],
+      },
+      shadow: { color: '#1e293b', offsetX: 4, offsetY: 6, blur: 3 },
+    });
+
+    const sourceDoc = createDefaultDocumentState({
+      dpi: 300,
+      pages: [createDefaultPageSurface({ id: 'p1', width: 400, height: 300, margin: 0 })],
+      nodes: [gradShape, textNode],
+    });
+
+    const pdfBytes = await exportDocumentPdf(sourceDoc, assets, {
+      embedMetadata: true,
+      useWorker: false,
+    });
+    const importAssets = new AssetStore();
+    const restored = await importDocumentPdf(pdfBytes, importAssets, { useWorker: false });
+
+    expect(restored.nodes).toHaveLength(2);
+    expect(restored.nodes[0]).toEqual(gradShape);
+    expect(restored.nodes[1]).toEqual(textNode);
+
+    importAssets.clear();
+    assets.clear();
   });
 });

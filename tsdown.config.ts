@@ -29,6 +29,7 @@ export default defineConfig({
     'plugins/arrange': 'src/plugins/arrange.ts',
     'plugins/transform': 'src/plugins/transform.ts',
     'plugins/crop': 'src/plugins/crop.ts',
+    'plugins/text': 'src/plugins/text.ts',
     'export/index': 'src/export/index.ts',
     'export/export-worker': 'src/export/export-worker.ts',
     'export/pdf-worker': 'src/export/pdf-worker.ts',
