@@ -1,0 +1,152 @@
+{
+  "name": "paperkit",
+  "version": "0.1.0",
+  "description": "PaperKit — Standalone headless 2D layout, photo, vector, and document-printing engine (WebGPU-first with strippable WebGL2 fallback)",
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./core": {
+      "types": "./dist/core/index.d.ts",
+      "import": "./dist/core/index.js"
+    },
+    "./utils": {
+      "types": "./dist/utils/index.d.ts",
+      "import": "./dist/utils/index.js"
+    },
+    "./utils/units": {
+      "types": "./dist/utils/units.d.ts",
+      "import": "./dist/utils/units.js"
+    },
+    "./utils/geo": {
+      "types": "./dist/utils/geo.d.ts",
+      "import": "./dist/utils/geo.js"
+    },
+    "./utils/matrix": {
+      "types": "./dist/utils/matrix.d.ts",
+      "import": "./dist/utils/matrix.js"
+    },
+    "./utils/bezier": {
+      "types": "./dist/utils/bezier.d.ts",
+      "import": "./dist/utils/bezier.js"
+    },
+    "./utils/path": {
+      "types": "./dist/utils/path.d.ts",
+      "import": "./dist/utils/path.js"
+    },
+    "./utils/tessellate": {
+      "types": "./dist/utils/tessellate.d.ts",
+      "import": "./dist/utils/tessellate.js"
+    },
+    "./utils/color": {
+      "types": "./dist/utils/color.d.ts",
+      "import": "./dist/utils/color.js"
+    },
+    "./utils/packer": {
+      "types": "./dist/utils/packer.d.ts",
+      "import": "./dist/utils/packer.js"
+    },
+    "./webgpu": {
+      "types": "./dist/renderers/webgpu/index.d.ts",
+      "import": "./dist/renderers/webgpu/index.js"
+    },
+    "./webgl": {
+      "types": "./dist/renderers/webgl/index.d.ts",
+      "import": "./dist/renderers/webgl/index.js"
+    },
+    "./plugins": {
+      "types": "./dist/plugins/index.d.ts",
+      "import": "./dist/plugins/index.js"
+    },
+    "./plugins/gestures": {
+      "types": "./dist/plugins/gestures.d.ts",
+      "import": "./dist/plugins/gestures.js"
+    },
+    "./plugins/zoom-pan": {
+      "types": "./dist/plugins/zoom-pan.d.ts",
+      "import": "./dist/plugins/zoom-pan.js"
+    },
+    "./plugins/pen": {
+      "types": "./dist/plugins/pen.d.ts",
+      "import": "./dist/plugins/pen.js"
+    },
+    "./plugins/shapes": {
+      "types": "./dist/plugins/shapes.d.ts",
+      "import": "./dist/plugins/shapes.js"
+    },
+    "./plugins/snap": {
+      "types": "./dist/plugins/snap.d.ts",
+      "import": "./dist/plugins/snap.js"
+    },
+    "./plugins/history": {
+      "types": "./dist/plugins/history.d.ts",
+      "import": "./dist/plugins/history.js"
+    },
+    "./plugins/surface": {
+      "types": "./dist/plugins/surface.d.ts",
+      "import": "./dist/plugins/surface.js"
+    },
+    "./plugins/select": {
+      "types": "./dist/plugins/select.d.ts",
+      "import": "./dist/plugins/select.js"
+    },
+    "./plugins/align": {
+      "types": "./dist/plugins/align.d.ts",
+      "import": "./dist/plugins/align.js"
+    },
+    "./plugins/arrange": {
+      "types": "./dist/plugins/arrange.d.ts",
+      "import": "./dist/plugins/arrange.js"
+    },
+    "./plugins/transform": {
+      "types": "./dist/plugins/transform.d.ts",
+      "import": "./dist/plugins/transform.js"
+    },
+    "./plugins/crop": {
+      "types": "./dist/plugins/crop.d.ts",
+      "import": "./dist/plugins/crop.js"
+    },
+    "./export": {
+      "types": "./dist/export/index.d.ts",
+      "import": "./dist/export/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsdown",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "peerDependencies": {
+    "pdf-lib": "^1.17.1"
+  },
+  "peerDependenciesMeta": {
+    "pdf-lib": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^26.6.6",
+    "@webgpu/types": "^0.1.60",
+    "eslint": "^10.15.0",
+    "globals": "^17.14.0",
+    "pdf-lib": "^1.17.1",
+    "tsdown": "^0.21.4",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.73.0",
+    "vitest": "^5.1.1"
+  }
+}
