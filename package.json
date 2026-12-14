@@ -128,7 +128,10 @@
     "lint": "eslint .",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:gpu": "vitest run --config vitest.gpu.config.ts"
+    "test:gpu": "vitest run --config vitest.gpu.config.ts",
+    "verify:exports": "node scripts/verify-exports.mjs",
+    "verify:strip-webgl": "node scripts/verify-strip-webgl.mjs",
+    "verify": "pnpm test && pnpm run typecheck && pnpm run lint && pnpm run build && pnpm run verify:exports && pnpm run verify:strip-webgl"
   },
   "peerDependencies": {
     "pdf-lib": "^1.17.1"
