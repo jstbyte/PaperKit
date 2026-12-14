@@ -10,12 +10,13 @@ import type { BitmapLike } from '../assets/types.ts';
 import {
   shapeNodeToPathCommands,
   type ImageNode,
+  type Paint,
   type PathNode,
   type SceneNode,
   type ShapeNode,
   type TextNode,
 } from '../document/types.ts';
-import { rasterizeTextNode } from './text-layout.ts';
+import { layoutTextLines, rasterizeTextNode } from './text-layout.ts';
 
 /** Rasterized, blurred drop-shadow bitmap in local node coordinates. */
 export interface RasterizedNodeShadow {
@@ -219,17 +220,19 @@ function buildSilhouetteAlpha(
     const textRaster = rasterizeTextNode(node as TextNode, resScale);
     const data = (textRaster?.bitmap as unknown as { data?: Uint8Array })?.data;
     if (textRaster && data) {
-      const padPxX = Math.round(padLocal * resScale);
-      const padPxY = Math.round(padLocal * resScale);
       const tw = textRaster.bitmap.width;
       const th = textRaster.bitmap.height;
-      for (let ty = 0; ty < th; ty++) {
-        const dy = ty + padPxY;
-        if (dy < 0 || dy >= pxH) continue;
-        for (let tx = 0; tx < tw; tx++) {
-          const dx = tx + padPxX;
-          if (dx < 0 || dx >= pxW) continue;
-          alpha[dy * pxW + dx] = data[(ty * tw + tx) * 4 + 3] / 255;
+      const lw = textRaster.logicalWidth;
+      const lh = textRaster.logicalHeight;
+      for (let py = 0; py < pxH; py++) {
+        const ly = (py + 0.5) / resScale - padLocal;
+        if (ly < 0 || ly >= lh) continue;
+        const ty = Math.min(th - 1, Math.max(0, Math.floor((ly / lh) * th)));
+        for (let px = 0; px < pxW; px++) {
+          const lx = (px + 0.5) / resScale - padLocal;
+          if (lx < 0 || lx >= lw) continue;
+          const tx = Math.min(tw - 1, Math.max(0, Math.floor((lx / lw) * tw)));
+          alpha[py * pxW + px] = data[(ty * tw + tx) * 4 + 3] / 255;
         }
       }
       return alpha;
@@ -250,13 +253,23 @@ function buildSilhouetteAlpha(
   return alpha;
 }
 
+function serializeShadowPaintKey(paint: Paint | null): string {
+  if (!paint) return 'none';
+  if (paint.kind === 'solid') return `s:${paint.color}:${paint.opacity ?? 1}`;
+  if (paint.kind === 'linear-gradient') {
+    return `lg:${paint.x0},${paint.y0},${paint.x1},${paint.y1}:${paint.opacity ?? 1}:${paint.stops.map((s) => `${s.offset}:${s.color}:${s.opacity ?? 1}`).join(',')}`;
+  }
+  return `rg:${paint.cx},${paint.cy},${paint.r}:${paint.opacity ?? 1}:${paint.stops.map((s) => `${s.offset}:${s.color}:${s.opacity ?? 1}`).join(',')}`;
+}
+
 function buildShadowCacheKey(
   node: SceneNode,
   assets: AssetStore | null,
   resScale: number,
+  nodeHeight: number,
 ): string {
   const sh = node.shadow!;
-  const base = `${node.kind}|${node.width.toFixed(2)}x${node.height.toFixed(2)}|${sh.color}|${sh.blur.toFixed(2)}|${sh.opacity ?? 1}|${node.stroke?.width ?? 0}|${resScale.toFixed(3)}`;
+  const base = `${node.kind}|${node.width.toFixed(2)}x${nodeHeight.toFixed(2)}|${sh.color}|${sh.blur.toFixed(2)}|${sh.opacity ?? 1}|${node.stroke?.width ?? 0}|${resScale.toFixed(3)}`;
   if (node.kind === 'shape') {
     const s = node as ShapeNode;
     return `${base}|${s.shape}|${s.cornerRadius ?? 0}|${s.sides ?? 0}|${s.fill ? 1 : 0}`;
@@ -272,7 +285,7 @@ function buildShadowCacheKey(
   }
   if (node.kind === 'text') {
     const t = node as TextNode;
-    return `${base}|${t.text}|${t.fontFamily}|${t.fontSize}|${t.fontWeight}|${t.fontStyle}|${t.lineHeight}|${t.letterSpacing}|${t.align}|${t.autoHeight ? 1 : 0}`;
+    return `${base}|${t.text}|${t.fontFamily}|${t.fontSize}|${t.fontWeight}|${t.fontStyle}|${t.lineHeight}|${t.letterSpacing}|${t.align}|${t.autoHeight ? 1 : 0}|${serializeShadowPaintKey(t.fill)}|${t.stroke ? `${t.stroke.color}:${t.stroke.opacity ?? 1}` : 'none'}`;
   }
   return `${base}|${node.id}`;
 }
@@ -287,17 +300,21 @@ export function rasterizeNodeShadow(
   scale: number = 1,
 ): RasterizedNodeShadow | null {
   const sh = node.shadow;
-  if (!sh || node.width <= 0 || node.height <= 0) return null;
+  const effectiveHeight =
+    node.kind === 'text' && (node as TextNode).autoHeight
+      ? Math.max(node.height, layoutTextLines(node as TextNode).contentHeightPx)
+      : node.height;
+  if (!sh || node.width <= 0 || effectiveHeight <= 0) return null;
   const parsed = parseColor(sh.color);
   const shOpacity = Math.min(1, Math.max(0, sh.opacity ?? 1));
   if (!parsed || parsed.a === 0 || shOpacity <= 0) return null;
 
   const safeScale = Math.min(2, Math.max(0.25, Number.isFinite(scale) ? scale : 1));
-  const maxDim = Math.max(node.width, node.height, 1);
+  const maxDim = Math.max(node.width, effectiveHeight, 1);
   const resScale = Math.min(safeScale, 256 / maxDim);
-  const quantizedScale = Math.max(0.125, Math.round(resScale * 8) / 8);
+  const quantizedScale = Math.max(0.25, Math.round(resScale * 4) / 4);
 
-  const key = buildShadowCacheKey(node, assets, quantizedScale);
+  const key = buildShadowCacheKey(node, assets, quantizedScale, effectiveHeight);
   const existing = shadowCache.get(key);
   if (existing) {
     shadowCache.delete(key);
@@ -308,7 +325,7 @@ export function rasterizeNodeShadow(
   const blur = Math.max(0, sh.blur);
   const padLocal = Math.ceil(blur * 1.5) + Math.ceil((node.stroke?.width ?? 0) / 2) + 2;
   const logicalWidth = node.width + padLocal * 2;
-  const logicalHeight = node.height + padLocal * 2;
+  const logicalHeight = effectiveHeight + padLocal * 2;
   const pxW = Math.max(1, Math.ceil(logicalWidth * quantizedScale));
   const pxH = Math.max(1, Math.ceil(logicalHeight * quantizedScale));
 

@@ -19,6 +19,7 @@ import {
   serializeDocument,
 } from '../../src/core/document/codec.ts';
 import { hitTestNodes } from '../../src/core/input/hit-test.ts';
+import { rasterizeNodeShadow } from '../../src/core/render/shadow.ts';
 import { layoutTextLines } from '../../src/core/render/text-layout.ts';
 import { cullVisibleNodes } from '../../src/core/render/viewport-host.ts';
 
@@ -448,5 +449,50 @@ describe('DocumentCodec', () => {
     expect(scaled.lineHeight).toBe(1.5);
 
     store.dispose();
+  });
+
+  it('invalidates TextNode shadow cache on fill change and keeps autoHeight overflow in hitTestNodes/cullVisibleNodes', () => {
+    const assets = new AssetStore();
+    const solidText = createDefaultTextNode('Alpha', {
+      id: 'sh-txt',
+      width: 400,
+      height: 60,
+      fill: { kind: 'solid', color: '#000000', opacity: 1 },
+      shadow: { color: '#ff0000', offsetX: 10, offsetY: 10, blur: 4 },
+    });
+    const sh1 = rasterizeNodeShadow(solidText, assets, 1);
+    expect(sh1).not.toBeNull();
+    const data1 = (sh1!.bitmap as unknown as { data: Uint8Array }).data;
+    expect(data1.some((v, idx) => idx % 4 === 3 && v > 0)).toBe(true);
+
+    // Changing TextNode fill opacity to 0 must produce a different (transparent) shadow, not hit stale cache
+    const invisibleFillText: TextNode = {
+      ...solidText,
+      fill: { kind: 'solid', color: '#000000', opacity: 0 },
+    };
+    const sh2 = rasterizeNodeShadow(invisibleFillText, assets, 1);
+    const data2 = (sh2!.bitmap as unknown as { data: Uint8Array }).data;
+    expect(data2.every((v, idx) => idx % 4 !== 3 || v === 0)).toBe(true);
+
+    // autoHeight: true with small stored height (20) but multi-line text extending past y=60
+    const autoText = createDefaultTextNode('Line one\nLine two\nLine three\nLine four', {
+      id: 'auto-txt',
+      x: 0,
+      y: 0,
+      width: 200,
+      height: 20,
+      fontSize: 20,
+      lineHeight: 1.5,
+      autoHeight: true,
+    });
+    const registry = new NodeTypeRegistry();
+    expect(hitTestNodes([autoText], [], { x: 50, y: 75 }, 1, {}, registry)).toEqual({
+      kind: 'body',
+      nodeId: 'auto-txt',
+    });
+    const visible = cullVisibleNodes([autoText], { x: 0, y: 60, width: 200, height: 100 });
+    expect(visible.map((n) => n.id)).toEqual(['auto-txt']);
+
+    assets.clear();
   });
 });

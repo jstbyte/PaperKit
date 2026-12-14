@@ -910,4 +910,64 @@ describe('exportDocumentPdf', () => {
       assets.clear();
     }
   });
+
+  it('exports TextNode gradients with stop-0 opacity 0, stroke, and degenerate zero-length vector safely in PDF', async () => {
+    const assets = new AssetStore();
+    const page = createDefaultPageSurface({ width: 400, height: 200, margin: 0, backgroundColor: '#ffffff' });
+    const fadeGradTxt = createDefaultTextNode('FadeText', {
+      id: 'txt-fade-grad',
+      x: 10,
+      y: 20,
+      width: 220,
+      height: 60,
+      fontSize: 36,
+      fill: {
+        kind: 'linear-gradient',
+        x0: 0,
+        y0: 0,
+        x1: 1,
+        y1: 0,
+        stops: [
+          { offset: 0, color: '#ff0000', opacity: 0 },
+          { offset: 1, color: '#0000ff', opacity: 1 },
+        ],
+      },
+      stroke: { color: '#111827', width: 2 },
+    });
+    const zeroVecTxt = createDefaultTextNode('ZeroVec', {
+      id: 'txt-zero-vec',
+      x: 10,
+      y: 100,
+      width: 200,
+      height: 60,
+      fontSize: 32,
+      fill: {
+        kind: 'linear-gradient',
+        x0: 0.5,
+        y0: 0.5,
+        x1: 0.5,
+        y1: 0.5,
+        stops: [
+          { offset: 0, color: '#10b981' },
+          { offset: 1, color: '#047857' },
+        ],
+      },
+    });
+    const doc = createDefaultDocumentState({ pages: [page], nodes: [fadeGradTxt, zeroVecTxt] });
+
+    const pdfBytes = await exportDocumentPdf(doc, assets, { useWorker: false });
+    const loaded = await PDFDocument.load(pdfBytes);
+    const streamText = readPageContentText(loaded, 0);
+    expect(streamText).toMatch(/BT[\s\S]*Tj[\s\S]*ET/);
+    // Clipped gradient shading + stroke outline pass (Tr 1) should both be emitted
+    expect(streamText).toMatch(/\bsh\b/);
+    expect(streamText).toMatch(/\b1 Tr\b/);
+    expect(streamText).not.toContain('NaN');
+    // Only 1 shading should be registered (fadeGradTxt); zeroVecTxt falls back to solid color
+    const shadings = loaded.getPage(0).node.Resources()?.lookup(PDFName.of('Shading'));
+    const dict = shadings as unknown as { entries?: () => Iterable<[unknown, unknown]> };
+    expect(dict?.entries ? Array.from(dict.entries()).length : 0).toBe(1);
+
+    assets.clear();
+  });
 });

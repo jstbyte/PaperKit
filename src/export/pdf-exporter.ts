@@ -903,32 +903,51 @@ export async function exportDocumentPdf(
         const topOffset = Math.max(0, (layout.lineHeightPx - fontSize) * 0.12);
         const baselineOffset = topOffset + fontSize * 0.85;
 
-        const solidFill =
-          t.fill?.kind === 'solid'
-            ? parseColor(t.fill.color)
-            : t.fill && t.fill.stops.length > 0
-              ? parseColor(normalizeGradientStops(t.fill.stops)[0]?.cssColor)
-              : null;
-        const fillAlpha =
-          t.fill && solidFill
-            ? opacity * (solidFill.a / 255) * (t.fill.opacity ?? 1)
-            : 0;
+        let solidRgb: readonly [number, number, number] | null = null;
+        let fillAlpha = 0;
+        let shadingName: ReturnType<typeof PDFName.of> | null = null;
+
+        if (t.fill) {
+          if (t.fill.kind === 'solid') {
+            const parsed = parseColor(t.fill.color);
+            if (parsed && parsed.a > 0) {
+              solidRgb = [parsed.r / 255, parsed.g / 255, parsed.b / 255];
+              fillAlpha = opacity * (parsed.a / 255) * (t.fill.opacity ?? 1);
+            }
+          } else {
+            const norm = normalizeGradientStops(t.fill.stops);
+            if (norm.length > 0) {
+              const isZeroLinear =
+                t.fill.kind === 'linear-gradient' &&
+                Math.pow((t.fill.x1 - t.fill.x0) * t.width, 2) +
+                  Math.pow((t.fill.y1 - t.fill.y0) * t.height, 2) <=
+                  1e-8;
+              const isZeroRadial =
+                t.fill.kind === 'radial-gradient' &&
+                Math.max(0, t.fill.r) * Math.max(t.width, t.height) <= 1e-6;
+              if (norm.length === 1 || isZeroLinear || isZeroRadial) {
+                const stop = isZeroRadial ? norm[norm.length - 1] : norm[0];
+                solidRgb = [stop.r, stop.g, stop.b];
+                fillAlpha = opacity * stop.a * (t.fill.opacity ?? 1);
+              } else {
+                const maxStopAlpha = norm.reduce((acc, s) => Math.max(acc, s.a), 0);
+                fillAlpha = opacity * maxStopAlpha * (t.fill.opacity ?? 1);
+                if (fillAlpha > 0) {
+                  shadingName = registerPageShading(page, t.fill, norm, t.width, t.height);
+                }
+              }
+            }
+          }
+        }
+
         const strokeRgba =
           t.stroke && t.stroke.width > 0 ? parseColor(t.stroke.color) : null;
         const strokeAlpha =
           t.stroke && strokeRgba ? opacity * (strokeRgba.a / 255) * (t.stroke.opacity ?? 1) : 0;
 
-        const doFill = Boolean(t.fill && fillAlpha > 0);
+        const doFill = Boolean(t.fill && fillAlpha > 0 && (solidRgb !== null || shadingName !== null));
         const doStroke = Boolean(t.stroke && strokeAlpha > 0);
         if (doFill || doStroke) {
-          let shadingName: ReturnType<typeof PDFName.of> | null = null;
-          if (t.fill && t.fill.kind !== 'solid') {
-            const norm = normalizeGradientStops(t.fill.stops);
-            if (norm.length >= 2) {
-              shadingName = registerPageShading(page, t.fill, norm, t.width, t.height);
-            }
-          }
-
           for (let i = 0; i < layout.lines.length; i++) {
             const line = layout.lines[i];
             if (!line) continue;
@@ -950,48 +969,93 @@ export async function exportDocumentPdf(
                   : 0;
             const baselineY = i * layout.lineHeightPx + baselineOffset;
 
-            const lineOps: ReturnType<typeof pushGraphicsState>[] = [
-              pushGraphicsState(),
-              concatTransformationMatrix(1, 0, 0, -1, lineX, baselineY),
-            ];
-            if ((doFill && fillAlpha < 0.999) || (doStroke && strokeAlpha < 0.999)) {
-              lineOps.push(
-                setGraphicsState(
-                  getAlphaStateName(page, doFill ? fillAlpha : 1, doStroke ? strokeAlpha : 1),
+            if (doFill) {
+              const fillOps: ReturnType<typeof pushGraphicsState>[] = [
+                pushGraphicsState(),
+                concatTransformationMatrix(1, 0, 0, -1, lineX, baselineY),
+              ];
+              if (shadingName) {
+                if (fillAlpha < 0.999) {
+                  fillOps.push(setGraphicsState(getAlphaStateName(page, fillAlpha, 1)));
+                }
+                fillOps.push(beginText(), setFontAndSize(fontName, fontSize));
+                if (Math.abs(spacing) > 1e-4) {
+                  fillOps.push(setCharacterSpacing(spacing));
+                }
+                fillOps.push(
+                  setTextRenderingMode(TextRenderingMode.Clip),
+                  showText(encoded),
+                  endText(),
+                  concatTransformationMatrix(1, 0, 0, -1, -lineX, baselineY),
+                  PDFOperator.of(PDFOperatorNames.ShadingFill, [shadingName]),
+                  popGraphicsState(),
+                );
+              } else {
+                if (fillAlpha < 0.999 || (doStroke && strokeAlpha < 0.999)) {
+                  fillOps.push(
+                    setGraphicsState(
+                      getAlphaStateName(
+                        page,
+                        fillAlpha,
+                        doStroke ? strokeAlpha : 1,
+                      ),
+                    ),
+                  );
+                }
+                if (solidRgb) {
+                  fillOps.push(setFillingRgbColor(solidRgb[0], solidRgb[1], solidRgb[2]));
+                }
+                if (doStroke && strokeRgba && t.stroke) {
+                  fillOps.push(
+                    setStrokingRgbColor(
+                      strokeRgba.r / 255,
+                      strokeRgba.g / 255,
+                      strokeRgba.b / 255,
+                    ),
+                    setLineWidth(t.stroke.width),
+                  );
+                }
+                fillOps.push(beginText(), setFontAndSize(fontName, fontSize));
+                if (Math.abs(spacing) > 1e-4) {
+                  fillOps.push(setCharacterSpacing(spacing));
+                }
+                if (doStroke) {
+                  fillOps.push(setTextRenderingMode(TextRenderingMode.FillAndOutline));
+                }
+                fillOps.push(showText(encoded), endText(), popGraphicsState());
+              }
+              page.pushOperators(...fillOps);
+            }
+
+            if (doStroke && (!doFill || shadingName !== null) && strokeRgba && t.stroke) {
+              const strokeOps: ReturnType<typeof pushGraphicsState>[] = [
+                pushGraphicsState(),
+                concatTransformationMatrix(1, 0, 0, -1, lineX, baselineY),
+              ];
+              if (strokeAlpha < 0.999) {
+                strokeOps.push(setGraphicsState(getAlphaStateName(page, 1, strokeAlpha)));
+              }
+              strokeOps.push(
+                setStrokingRgbColor(
+                  strokeRgba.r / 255,
+                  strokeRgba.g / 255,
+                  strokeRgba.b / 255,
                 ),
-              );
-            }
-            if (doFill && solidFill && !shadingName) {
-              lineOps.push(
-                setFillingRgbColor(solidFill.r / 255, solidFill.g / 255, solidFill.b / 255),
-              );
-            }
-            if (doStroke && strokeRgba && t.stroke) {
-              lineOps.push(
-                setStrokingRgbColor(strokeRgba.r / 255, strokeRgba.g / 255, strokeRgba.b / 255),
                 setLineWidth(t.stroke.width),
+                beginText(),
+                setFontAndSize(fontName, fontSize),
               );
-            }
-            lineOps.push(beginText(), setFontAndSize(fontName, fontSize));
-            if (Math.abs(spacing) > 1e-4) {
-              lineOps.push(setCharacterSpacing(spacing));
-            }
-            if (shadingName) {
-              lineOps.push(setTextRenderingMode(TextRenderingMode.Clip));
-            } else if (doFill && doStroke) {
-              lineOps.push(setTextRenderingMode(TextRenderingMode.FillAndOutline));
-            } else if (!doFill && doStroke) {
-              lineOps.push(setTextRenderingMode(TextRenderingMode.Outline));
-            }
-            lineOps.push(showText(encoded), endText());
-            if (shadingName) {
-              lineOps.push(
-                concatTransformationMatrix(1, 0, 0, -1, -lineX, baselineY),
-                PDFOperator.of(PDFOperatorNames.ShadingFill, [shadingName]),
+              if (Math.abs(spacing) > 1e-4) {
+                strokeOps.push(setCharacterSpacing(spacing));
+              }
+              strokeOps.push(
+                setTextRenderingMode(TextRenderingMode.Outline),
+                showText(encoded),
+                endText(),
+                popGraphicsState(),
               );
+              page.pushOperators(...strokeOps);
             }
-            lineOps.push(popGraphicsState());
-            page.pushOperators(...lineOps);
           }
         }
       }

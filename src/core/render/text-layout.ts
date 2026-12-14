@@ -361,19 +361,28 @@ export function rasterizeTextNode(
 
   if (!bitmap) {
     // Deterministic Node fallback without OffscreenCanvas
-    const fallbackColor =
-      node.fill?.kind === 'solid'
-        ? parseColor(node.fill.color)
-        : node.fill && node.fill.stops.length > 0
-          ? parseColor(node.fill.stops[0].color)
-          : parseColor(node.stroke?.color);
-    const rgba = fallbackColor ?? { r: 17, g: 24, b: 39, a: 255 };
+    let fallbackColor = null;
+    let extraOpacity = 1;
+    if (node.fill?.kind === 'solid') {
+      fallbackColor = parseColor(node.fill.color);
+      extraOpacity = Math.min(1, Math.max(0, node.fill.opacity ?? 1));
+    } else if (node.fill && node.fill.stops.length > 0) {
+      fallbackColor = parseColor(node.fill.stops[0].color);
+      extraOpacity = Math.min(1, Math.max(0, (node.fill.opacity ?? 1) * (node.fill.stops[0].opacity ?? 1)));
+    } else if (node.stroke && node.stroke.width > 0) {
+      fallbackColor = parseColor(node.stroke.color);
+      extraOpacity = Math.min(1, Math.max(0, node.stroke.opacity ?? 1));
+    }
+    const rgba = fallbackColor ?? { r: 0, g: 0, b: 0, a: 0 };
+    const finalAlpha = Math.min(255, Math.max(0, Math.round(rgba.a * extraOpacity)));
     const data = new Uint8Array(pxW * pxH * 4);
-    for (let i = 0; i < data.length; i += 4) {
-      data[i] = rgba.r;
-      data[i + 1] = rgba.g;
-      data[i + 2] = rgba.b;
-      data[i + 3] = rgba.a;
+    if (finalAlpha > 0) {
+      for (let i = 0; i < data.length; i += 4) {
+        data[i] = rgba.r;
+        data[i + 1] = rgba.g;
+        data[i + 2] = rgba.b;
+        data[i + 3] = finalAlpha;
+      }
     }
     bitmap = { width: pxW, height: pxH, data };
   }

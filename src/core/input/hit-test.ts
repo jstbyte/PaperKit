@@ -18,7 +18,9 @@ import {
   computeNodesBounds,
   isInteractiveNode,
   type SceneNode,
+  type TextNode,
 } from '../document/types.ts';
+import { layoutTextLines } from '../render/text-layout.ts';
 
 /** Resize handle identifier around a node or multi-selection bounding box. */
 export type HandleKind = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
@@ -57,8 +59,12 @@ const aabbCache = new WeakMap<SceneNode, Rect2D>();
 export function getCachedNodeAabb(node: SceneNode): Rect2D {
   const cached = aabbCache.get(node);
   if (cached) return cached;
+  const effectiveHeight =
+    node.kind === 'text' && (node as TextNode).autoHeight
+      ? Math.max(node.height, layoutTextLines(node as TextNode).contentHeightPx)
+      : node.height;
   const aabb = computeRotatedRectAabb(
-    { x: node.x, y: node.y, width: node.width, height: node.height },
+    { x: node.x, y: node.y, width: node.width, height: effectiveHeight },
     node.rotationDeg,
   );
   aabbCache.set(node, aabb);
