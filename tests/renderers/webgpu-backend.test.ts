@@ -11,6 +11,7 @@ import {
 } from '../../src/core/document/types.ts';
 import type { RenderFrame } from '../../src/core/render/types.ts';
 import { createWebGPUBackend } from '../../src/renderers/webgpu/index.ts';
+import { detectMobileProfile } from '../../src/index.ts';
 
 function createMockGpuEnvironment() {
   const destroyedTextures: unknown[] = [];
@@ -488,5 +489,33 @@ describe('WebGPUBackend', () => {
 
     backend.dispose();
     assets.clear();
+  });
+
+  it('detectMobileProfile returns recommended maxDpr and sampleCount for mobile vs desktop', () => {
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {
+        userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)',
+        maxTouchPoints: 5,
+      },
+      configurable: true,
+    });
+    expect(detectMobileProfile()).toEqual({
+      isMobile: true,
+      recommendedMaxDpr: 2,
+      recommendedSampleCount: 1,
+    });
+
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {
+        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+        maxTouchPoints: 0,
+      },
+      configurable: true,
+    });
+    expect(detectMobileProfile()).toEqual({
+      isMobile: false,
+      recommendedMaxDpr: 2,
+      recommendedSampleCount: 4,
+    });
   });
 });

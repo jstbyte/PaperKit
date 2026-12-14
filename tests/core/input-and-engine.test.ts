@@ -172,6 +172,36 @@ describe('PaperEngine lifecycle & ViewportHost', () => {
     engine.dispose();
   });
 
+  it('clamps dpr when AttachRendererOptions.maxDpr is set while preserving numeric dpr', async () => {
+    const engine = createPaperEngine();
+    engine.viewport.setViewportSize(400, 300);
+    const frames: RenderFrame[] = [];
+    const backend: RenderBackend = {
+      kind: 'mock',
+      init: vi.fn(async () => {}),
+      renderFrame: vi.fn((frame: RenderFrame) => {
+        frames.push(frame);
+      }),
+      invalidateNode: vi.fn(),
+      dispose: vi.fn(),
+    };
+    const canvas = {} as HTMLCanvasElement;
+
+    await engine.attachRenderer(canvas, backend, { dpr: 3, maxDpr: 2 });
+    engine.renderNow();
+    expect(frames.at(-1)?.dpr).toBe(2);
+
+    await engine.attachRenderer(canvas, backend, { dpr: 1.5, maxDpr: 2 });
+    engine.renderNow();
+    expect(frames.at(-1)?.dpr).toBe(1.5);
+
+    await engine.attachRenderer(canvas, backend, 3);
+    engine.renderNow();
+    expect(frames.at(-1)?.dpr).toBe(3);
+
+    engine.dispose();
+  });
+
   it('enforces per-node transform capability policies in hitTestNodes and ViewportHost showHandles', async () => {
     const registry = new NodeTypeRegistry();
     interface PinNode extends CustomNode {

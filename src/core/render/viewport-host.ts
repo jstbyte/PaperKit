@@ -74,6 +74,12 @@ function buildSelectionOverlay(
   };
 }
 
+/** Options for `ViewportHost.attach` and `PaperEngine.attachRenderer`. */
+export interface AttachRendererOptions {
+  readonly dpr?: number;
+  readonly maxDpr?: number;
+}
+
 /**
  * Coordinates render scheduling (`requestAnimationFrame` / microtask fallback),
  * viewport culling, overlay evaluation, and active `RenderBackend` lifecycle.
@@ -115,14 +121,20 @@ export class ViewportHost {
   async attach(
     canvas: HTMLCanvasElement | OffscreenCanvas,
     backend: RenderBackend,
-    dpr: number = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+    dprOrOptions?: number | AttachRendererOptions,
   ): Promise<void> {
     if (this.disposed) {
       throw new Error('Cannot attach renderer to disposed ViewportHost');
     }
     const token = ++this.attachSeq;
     this.detach();
-    this.dpr = Math.max(1, dpr);
+    const defaultDpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    const rawDpr =
+      typeof dprOrOptions === 'number' ? dprOrOptions : (dprOrOptions?.dpr ?? defaultDpr);
+    const maxDpr = typeof dprOrOptions === 'object' ? dprOrOptions?.maxDpr : undefined;
+    const safeRaw = Number.isFinite(rawDpr) ? rawDpr : defaultDpr;
+    const clamped = maxDpr !== undefined ? Math.min(safeRaw, Math.max(1, maxDpr)) : safeRaw;
+    this.dpr = Math.max(1, clamped);
     this.canvas = canvas;
     await backend.init(canvas, this.assets, this.registry);
     if (this.disposed || token !== this.attachSeq) {

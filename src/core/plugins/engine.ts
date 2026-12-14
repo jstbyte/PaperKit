@@ -11,7 +11,7 @@ import {
 import { ViewportController } from '../input/viewport-controller.ts';
 import { Observable } from '../observable.ts';
 import type { OverlayProvider, RenderBackend } from '../render/types.ts';
-import { ViewportHost } from '../render/viewport-host.ts';
+import { ViewportHost, type AttachRendererOptions } from '../render/viewport-host.ts';
 import {
   FilterRegistry,
   type CommandArgs,
@@ -234,9 +234,9 @@ export class PaperEngine {
   async attachRenderer(
     canvas: HTMLCanvasElement | OffscreenCanvas,
     backend: RenderBackend,
-    dpr?: number,
+    dprOrOptions?: number | AttachRendererOptions,
   ): Promise<void> {
-    await this.viewportHost.attach(canvas, backend, dpr);
+    await this.viewportHost.attach(canvas, backend, dprOrOptions);
   }
 
   /** Detach and dispose the active `RenderBackend`. */
