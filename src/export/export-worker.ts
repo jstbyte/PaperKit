@@ -1,5 +1,4 @@
 import { AssetStore } from '../core/assets/asset-store.ts';
-import type { BitmapLike } from '../core/assets/types.ts';
 import {
   computeNodesBounds,
   shapeNodeToPathCommands,
@@ -14,6 +13,12 @@ import {
 import { composeNodeMatrix } from '../utils/matrix.ts';
 import { scalePathCommands, type PathCommand } from '../utils/path.ts';
 import { renderImageNodeToRgba } from './image-processor.ts';
+import {
+  hydrateAssetsFromWorker,
+  isDedicatedWorkerScope,
+  type SerializedWorkerImageAsset,
+  type SerializedWorkerMaskAsset,
+} from './worker-assets.ts';
 
 /** Options for rasterizing a document page to a `Blob`. */
 export interface RasterExportOptions {
@@ -23,23 +28,6 @@ export interface RasterExportOptions {
   readonly scale?: number;
   readonly useWorker?: boolean;
   readonly workerFactory?: () => Worker;
-}
-
-export interface SerializedWorkerImageAsset {
-  readonly id: string;
-  readonly width: number;
-  readonly height: number;
-  readonly bitmap?: ImageBitmap;
-  readonly rgba?: Uint8Array;
-  readonly mimeType?: string;
-  readonly name?: string;
-}
-
-export interface SerializedWorkerMaskAsset {
-  readonly id: string;
-  readonly width: number;
-  readonly height: number;
-  readonly data: Uint8Array;
 }
 
 export interface RasterWorkerRequest {
@@ -324,56 +312,12 @@ export async function renderDocumentPageToRaster(
   });
 }
 
-function isDedicatedWorkerScope(): boolean {
-  if (typeof document !== 'undefined') return false;
-  if (typeof self === 'undefined') return false;
-  const g = self as unknown as {
-    postMessage?: unknown;
-    importScripts?: unknown;
-    DedicatedWorkerGlobalScope?: unknown;
-  };
-  return (
-    typeof g.postMessage === 'function' &&
-    (typeof g.DedicatedWorkerGlobalScope === 'function' || typeof g.importScripts === 'function')
-  );
-}
-
 if (isDedicatedWorkerScope()) {
   self.addEventListener('message', async (ev: MessageEvent<RasterWorkerRequest>) => {
     const req = ev.data;
     if (!req || typeof req.id !== 'number') return;
-    const workerAssets = new AssetStore();
+    const workerAssets = hydrateAssetsFromWorker(req.images, req.masks);
     try {
-      for (const img of req.images) {
-        if (img.bitmap) {
-          workerAssets.registerImage({
-            id: img.id,
-            bitmap: img.bitmap,
-            mimeType: img.mimeType,
-            name: img.name,
-          });
-        } else if (img.rgba) {
-          const bmp: BitmapLike & { readonly data: Uint8Array } = {
-            width: img.width,
-            height: img.height,
-            data: img.rgba,
-          };
-          workerAssets.registerImage({
-            id: img.id,
-            bitmap: bmp,
-            mimeType: img.mimeType,
-            name: img.name,
-          });
-        }
-      }
-      for (const mask of req.masks) {
-        workerAssets.registerMask({
-          id: mask.id,
-          width: mask.width,
-          height: mask.height,
-          data: mask.data,
-        });
-      }
       const blob = await renderDocumentPageToRaster(req.doc, workerAssets, req.options);
       const buffer = await blob.arrayBuffer();
       const response: RasterWorkerResponse = {

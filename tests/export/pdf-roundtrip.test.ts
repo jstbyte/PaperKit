@@ -372,4 +372,95 @@ describe('PDF compression and lossless round-trip', () => {
       importDocumentPdf(plainBytes, new AssetStore(), { requireMetadata: true }),
     ).rejects.toThrow(/metadata/i);
   });
+
+  it('importDocumentPdf hydrates AssetStore from Worker response and supports useWorker: false', async () => {
+    const exportAssets = new AssetStore();
+    const imgId = exportAssets.registerImage({
+      id: 'w-img-1',
+      bitmap: makeBitmap(2, 2, new Uint8Array(16).fill(200)),
+      name: 'worker.png',
+    });
+    const maskId = exportAssets.registerMask({
+      id: 'w-mask-1',
+      width: 2,
+      height: 2,
+      data: new Uint8Array([255, 0, 255, 0]),
+    });
+    const sourceDoc = createDefaultDocumentState({
+      pages: [createDefaultPageSurface({ id: 'p1', width: 200, height: 200 })],
+      nodes: [
+        createDefaultImageNode(imgId, {
+          id: 'n1',
+          mask: { assetId: maskId, feather: 0, inverted: false },
+        }),
+      ],
+    });
+    const pdfBytes = await exportDocumentPdf(sourceDoc, exportAssets, {
+      embedMetadata: true,
+      useWorker: false,
+    });
+
+    const origWorker = globalThis.Worker;
+    const origOffscreen = globalThis.OffscreenCanvas;
+    let terminated = false;
+
+    class MockImportWorker {
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      addEventListener(type: string, cb: (ev: MessageEvent) => void) {
+        if (type === 'message') this.onmessage = cb;
+      }
+      removeEventListener() {}
+      postMessage(msg: { id: number }) {
+        queueMicrotask(() => {
+          this.onmessage?.({
+            data: {
+              id: msg.id,
+              ok: true,
+              kind: 'import-pdf',
+              doc: sourceDoc,
+              images: [
+                {
+                  id: imgId,
+                  width: 2,
+                  height: 2,
+                  rgba: new Uint8Array(16).fill(200),
+                  name: 'worker.png',
+                },
+              ],
+              masks: [
+                {
+                  id: maskId,
+                  width: 2,
+                  height: 2,
+                  data: new Uint8Array([255, 0, 255, 0]),
+                },
+              ],
+            },
+          } as MessageEvent);
+        });
+      }
+      terminate() {
+        terminated = true;
+      }
+    }
+
+    globalThis.Worker = MockImportWorker as unknown as typeof Worker;
+    globalThis.OffscreenCanvas = class {} as unknown as typeof OffscreenCanvas;
+
+    try {
+      const workerImportAssets = new AssetStore();
+      const imported = await importDocumentPdf(pdfBytes, workerImportAssets, {
+        workerFactory: () => new MockImportWorker() as unknown as Worker,
+      });
+      expect(terminated).toBe(true);
+      expect(imported.nodes).toHaveLength(1);
+      expect(workerImportAssets.getImage(imgId)?.name).toBe('worker.png');
+      expect(workerImportAssets.getMask(maskId)?.data[0]).toBe(255);
+      workerImportAssets.clear();
+    } finally {
+      globalThis.Worker = origWorker;
+      globalThis.OffscreenCanvas = origOffscreen;
+      exportAssets.clear();
+    }
+  });
 });

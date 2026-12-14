@@ -29,6 +29,8 @@ import {
   type PdfEmbeddedManifest,
 } from './pdf-metadata.ts';
 import { encodeRgbaPng } from './png-codec.ts';
+import type { PdfWorkerRequest, PdfWorkerResponse } from './pdf-worker.ts';
+import { packageAssetsForWorker } from './worker-assets.ts';
 
 /** Options for `exportDocumentPdf`. */
 export interface PdfExportOptions {
@@ -45,6 +47,86 @@ export interface PdfExportOptions {
   readonly imageQuality?: number;
   /** Embed serialized PaperKit document JSON and original CoW assets inside the PDF for lossless `importDocumentPdf`. Default `false`. */
   readonly embedMetadata?: boolean;
+  /** Offload PDF assembly and PNG encoding to a Web Worker when available. Default `true`. */
+  readonly useWorker?: boolean;
+  /** Optional factory for supplying a bundled/custom `pdf-worker` instance. */
+  readonly workerFactory?: () => Worker;
+}
+
+let pdfExportWorkerSeq = 1;
+
+function createPdfExportWorker(customFactory?: () => Worker): Worker {
+  if (customFactory) return customFactory();
+  const pathname = (() => {
+    try {
+      return new URL(import.meta.url).pathname;
+    } catch {
+      return import.meta.url;
+    }
+  })();
+  const isSourceTs = pathname.endsWith('.ts') || pathname.endsWith('.mts');
+  const workerUrl = isSourceTs
+    ? new URL('./pdf-worker.ts', import.meta.url)
+    : new URL('./pdf-worker.js', import.meta.url);
+  return new Worker(workerUrl, { type: 'module' });
+}
+
+async function runPdfExportInWorker(
+  doc: DocumentState,
+  assets: AssetStore,
+  options: PdfExportOptions,
+): Promise<Uint8Array> {
+  const packaged = await packageAssetsForWorker(doc, assets, options.registry);
+  const worker = createPdfExportWorker(options.workerFactory);
+  const reqId = pdfExportWorkerSeq++;
+
+  return new Promise<Uint8Array>((resolve, reject) => {
+    const cleanup = (): void => {
+      worker.removeEventListener('message', onMessage);
+      worker.removeEventListener('error', onError);
+      worker.terminate();
+    };
+
+    const onMessage = (ev: MessageEvent<PdfWorkerResponse>): void => {
+      const data = ev.data;
+      if (!data || data.id !== reqId) return;
+      cleanup();
+      if (data.ok && data.kind === 'export-pdf') {
+        resolve(new Uint8Array(data.buffer));
+      } else {
+        reject(new Error(data.ok ? 'Unexpected PDF worker response' : data.error));
+      }
+    };
+
+    const onError = (ev: ErrorEvent): void => {
+      cleanup();
+      reject(new Error(ev.message || 'PDF export worker failed'));
+    };
+
+    worker.addEventListener('message', onMessage);
+    worker.addEventListener('error', onError);
+
+    const req: PdfWorkerRequest = {
+      id: reqId,
+      kind: 'export-pdf',
+      doc,
+      images: packaged.images,
+      masks: packaged.masks,
+      options: {
+        pageIds: options.pageIds,
+        includeBackground: options.includeBackground,
+        imageFormat: options.imageFormat,
+        imageQuality: options.imageQuality,
+        embedMetadata: options.embedMetadata,
+      },
+    };
+    try {
+      worker.postMessage(req, packaged.transfer);
+    } catch (err) {
+      cleanup();
+      reject(err instanceof Error ? err : new Error(String(err)));
+    }
+  });
 }
 
 interface EncodedPdfImage {
@@ -157,6 +239,22 @@ export async function exportDocumentPdf(
   assets: AssetStore,
   options: PdfExportOptions = {},
 ): Promise<Uint8Array> {
+  const canUseWorker =
+    options.useWorker !== false &&
+    typeof Worker !== 'undefined' &&
+    (Boolean(options.workerFactory) || typeof OffscreenCanvas !== 'undefined');
+
+  if (canUseWorker) {
+    try {
+      return await runPdfExportInWorker(doc, assets, options);
+    } catch (err) {
+      if (options.workerFactory) {
+        throw err;
+      }
+      // Fall back to main thread if Worker cannot be spawned (e.g. CSP)
+    }
+  }
+
   let pdfLib: typeof PdfLibModule;
   try {
     pdfLib = await import('pdf-lib');

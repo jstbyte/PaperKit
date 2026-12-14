@@ -534,4 +534,84 @@ describe('exportDocumentPdf', () => {
     expect(uniqueRefs.size).toBe(2);
     assets.clear();
   });
+
+  it('exportDocumentPdf dispatches to Web Worker when available, preserves caller bitmaps, and falls back when Worker is absent or useWorker is false', async () => {
+    const assets = new AssetStore();
+    const closeSpy = vi.fn();
+    const imgId = assets.registerImage({
+      bitmap: {
+        width: 2,
+        height: 2,
+        data: new Uint8Array(16).fill(255),
+        close: closeSpy,
+      } as unknown as ImageBitmap,
+    });
+    const maskId = assets.registerMask({
+      width: 2,
+      height: 2,
+      data: new Uint8Array([255, 255, 0, 0]),
+    });
+    const doc = createDefaultDocumentState({
+      pages: [createDefaultPageSurface({ width: 100, height: 100 })],
+      nodes: [
+        createDefaultImageNode(imgId, {
+          mask: { assetId: maskId, feather: 1, inverted: false },
+        }),
+      ],
+    });
+
+    const origWorker = globalThis.Worker;
+    const origOffscreen = globalThis.OffscreenCanvas;
+    let terminated = false;
+    let postedMessage: unknown = null;
+    const fakePdf = new Uint8Array([37, 80, 68, 70, 45, 49, 46, 55]);
+
+    class MockWorker {
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      addEventListener(type: string, cb: (ev: MessageEvent) => void) {
+        if (type === 'message') this.onmessage = cb;
+      }
+      removeEventListener() {}
+      postMessage(msg: { id: number; kind: string }) {
+        postedMessage = msg;
+        const copy = new Uint8Array(fakePdf);
+        queueMicrotask(() => {
+          this.onmessage?.({
+            data: { id: msg.id, ok: true, kind: 'export-pdf', buffer: copy.buffer },
+          } as MessageEvent);
+        });
+      }
+      terminate() {
+        terminated = true;
+      }
+    }
+
+    globalThis.Worker = MockWorker as unknown as typeof Worker;
+    globalThis.OffscreenCanvas = class {} as unknown as typeof OffscreenCanvas;
+
+    try {
+      const workerBytes = await exportDocumentPdf(doc, assets, {
+        workerFactory: () => new MockWorker() as unknown as Worker,
+      });
+      expect(Array.from(workerBytes)).toEqual(Array.from(fakePdf));
+      expect(terminated).toBe(true);
+      expect(postedMessage).not.toBeNull();
+      expect(closeSpy).not.toHaveBeenCalled();
+
+      // useWorker: false bypasses Worker and produces real PDF on main thread
+      terminated = false;
+      postedMessage = null;
+      const syncBytes = await exportDocumentPdf(doc, assets, { useWorker: false });
+      expect(postedMessage).toBeNull();
+      expect(syncBytes.byteLength).toBeGreaterThan(100);
+    } finally {
+      globalThis.Worker = origWorker;
+      globalThis.OffscreenCanvas = origOffscreen;
+    }
+
+    // Fallback when Worker is undefined
+    const fallbackBytes = await exportDocumentPdf(doc, assets);
+    expect(fallbackBytes.byteLength).toBeGreaterThan(100);
+    assets.clear();
+  });
 });

@@ -31,6 +31,7 @@ export default defineConfig({
     'plugins/crop': 'src/plugins/crop.ts',
     'export/index': 'src/export/index.ts',
     'export/export-worker': 'src/export/export-worker.ts',
+    'export/pdf-worker': 'src/export/pdf-worker.ts',
   },
   format: ['esm'],
   fixedExtension: false,

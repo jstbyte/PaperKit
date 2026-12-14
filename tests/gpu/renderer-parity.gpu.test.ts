@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createPaperEngine } from '../../src/core/plugins/engine.ts';
-import { selectPreviewBitmap } from '../../src/core/assets/asset-store.ts';
+import { AssetStore, selectPreviewBitmap } from '../../src/core/assets/asset-store.ts';
 import { registerImageWithMipmaps } from '../../src/core/assets/mipmap-generator.ts';
 import {
   createDefaultDocumentState,
@@ -9,7 +9,7 @@ import {
   createDefaultPathNode,
   createDefaultShapeNode,
 } from '../../src/core/document/types.ts';
-import { exportDocumentRaster } from '../../src/export/index.ts';
+import { exportDocumentPdf, exportDocumentRaster, importDocumentPdf } from '../../src/export/index.ts';
 import { computeHomography } from '../../src/utils/geo.ts';
 import { penPlugin } from '../../src/plugins/pen.ts';
 import { shapesPlugin } from '../../src/plugins/shapes.ts';
@@ -527,6 +527,51 @@ describe('headless Chromium GPU renderer parity', () => {
     const preview = selectPreviewBitmap(asset, 64, 64);
     expect(preview.width).toBeLessThanOrEqual(128);
 
+    engine.dispose();
+  });
+
+  it('exports and imports PDF with embedMetadata inside a real Chromium Web Worker while keeping caller bitmaps alive', async () => {
+    const engine = createPaperEngine();
+    const fullImg = await createImageBitmap(
+      new ImageData(
+        new Uint8ClampedArray(4 * 4 * 4).map((_, i) => (i % 4 === 0 || i % 4 === 3 ? 255 : 0)),
+        4,
+        4,
+      ),
+    );
+    const imgId = engine.assets.registerImage({
+      id: 'pdf-worker-img',
+      bitmap: fullImg,
+      name: 'worker-roundtrip.png',
+    });
+    const doc = createDefaultDocumentState({
+      pages: [createDefaultPageSurface({ width: 200, height: 200, margin: 0 })],
+      nodes: [createDefaultImageNode(imgId, { id: 'n-pdf', width: 100, height: 100 })],
+    });
+
+    const makePdfWorker = () =>
+      new Worker(new URL('../../src/export/pdf-worker.ts', import.meta.url), {
+        type: 'module',
+      });
+
+    const pdfBytes = await exportDocumentPdf(doc, engine.assets, {
+      embedMetadata: true,
+      workerFactory: makePdfWorker,
+    });
+    expect(pdfBytes.byteLength).toBeGreaterThan(200);
+    expect(fullImg.width).toBe(4);
+
+    const restoredAssets = new AssetStore();
+    const restoredDoc = await importDocumentPdf(pdfBytes, restoredAssets, {
+      workerFactory: makePdfWorker,
+    });
+    expect(restoredDoc.nodes).toHaveLength(1);
+    const restoredImg = restoredAssets.getImage(imgId);
+    expect(restoredImg).toBeDefined();
+    expect(restoredImg?.width).toBe(4);
+    expect(restoredImg?.height).toBe(4);
+
+    restoredAssets.clear();
     engine.dispose();
   });
 });

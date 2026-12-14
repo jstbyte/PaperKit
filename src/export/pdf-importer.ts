@@ -15,6 +15,8 @@ import {
   type PdfEmbeddedManifest,
 } from './pdf-metadata.ts';
 import { decodePngToRgba } from './png-codec.ts';
+import type { PdfWorkerRequest, PdfWorkerResponse } from './pdf-worker.ts';
+import { hydrateAssetsFromWorker } from './worker-assets.ts';
 
 /** Options for `importDocumentPdf`. */
 export interface PdfImportOptions {
@@ -25,6 +27,87 @@ export interface PdfImportOptions {
   readonly pageGapPx?: number;
   /** When `true`, throws if embedded PaperKit metadata is missing from the PDF. Default `false`. */
   readonly requireMetadata?: boolean;
+  /** Offload PDF parsing and PNG decoding to a Web Worker when available. Default `true`. */
+  readonly useWorker?: boolean;
+  /** Optional factory for supplying a bundled/custom `pdf-worker` instance. */
+  readonly workerFactory?: () => Worker;
+}
+
+let pdfImportWorkerSeq = 1;
+
+function createPdfImportWorker(customFactory?: () => Worker): Worker {
+  if (customFactory) return customFactory();
+  const pathname = (() => {
+    try {
+      return new URL(import.meta.url).pathname;
+    } catch {
+      return import.meta.url;
+    }
+  })();
+  const isSourceTs = pathname.endsWith('.ts') || pathname.endsWith('.mts');
+  const workerUrl = isSourceTs
+    ? new URL('./pdf-worker.ts', import.meta.url)
+    : new URL('./pdf-worker.js', import.meta.url);
+  return new Worker(workerUrl, { type: 'module' });
+}
+
+class PdfWorkerTaskError extends Error {}
+
+async function runPdfImportInWorker(
+  pdfBytes: Uint8Array,
+  assets: AssetStore,
+  options: PdfImportOptions,
+): Promise<DocumentState> {
+  const copy = new Uint8Array(pdfBytes);
+  const worker = createPdfImportWorker(options.workerFactory);
+  const reqId = pdfImportWorkerSeq++;
+
+  return new Promise<DocumentState>((resolve, reject) => {
+    const cleanup = (): void => {
+      worker.removeEventListener('message', onMessage);
+      worker.removeEventListener('error', onError);
+      worker.terminate();
+    };
+
+    const onMessage = (ev: MessageEvent<PdfWorkerResponse>): void => {
+      const data = ev.data;
+      if (!data || data.id !== reqId) return;
+      cleanup();
+      if (data.ok && data.kind === 'import-pdf') {
+        hydrateAssetsFromWorker(data.images, data.masks, assets);
+        resolve(data.doc);
+      } else {
+        reject(
+          new PdfWorkerTaskError(data.ok ? 'Unexpected PDF worker response' : data.error),
+        );
+      }
+    };
+
+    const onError = (ev: ErrorEvent): void => {
+      cleanup();
+      reject(new Error(ev.message || 'PDF import worker failed'));
+    };
+
+    worker.addEventListener('message', onMessage);
+    worker.addEventListener('error', onError);
+
+    const req: PdfWorkerRequest = {
+      id: reqId,
+      kind: 'import-pdf',
+      pdfBytes: copy,
+      options: {
+        dpi: options.dpi,
+        pageGapPx: options.pageGapPx,
+        requireMetadata: options.requireMetadata,
+      },
+    };
+    try {
+      worker.postMessage(req, [copy.buffer]);
+    } catch (err) {
+      cleanup();
+      reject(err instanceof Error ? err : new Error(String(err)));
+    }
+  });
 }
 
 interface StoredBitmap extends BitmapLike {
@@ -96,6 +179,22 @@ export async function importDocumentPdf(
   assets: AssetStore,
   options: PdfImportOptions = {},
 ): Promise<DocumentState> {
+  const canUseWorker =
+    options.useWorker !== false &&
+    typeof Worker !== 'undefined' &&
+    (Boolean(options.workerFactory) || typeof OffscreenCanvas !== 'undefined');
+
+  if (canUseWorker) {
+    try {
+      return await runPdfImportInWorker(pdfBytes, assets, options);
+    } catch (err) {
+      if (options.workerFactory || err instanceof PdfWorkerTaskError) {
+        throw err;
+      }
+      // Fall back to main thread if Worker cannot be spawned (e.g. CSP)
+    }
+  }
+
   let pdfLib: typeof PdfLibModule;
   try {
     pdfLib = await import('pdf-lib');
