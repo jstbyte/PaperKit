@@ -518,4 +518,85 @@ describe('WebGPUBackend', () => {
       recommendedSampleCount: 4,
     });
   });
+
+  it('enforces maxImageTextureBytes LRU budget across frames without mid-frame texture destruction', async () => {
+    const mock = createMockGpuEnvironment();
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { gpu: mock.navigatorGpu },
+      configurable: true,
+    });
+
+    const assets = new AssetStore();
+    const registry = new NodeTypeRegistry();
+    const idA = assets.registerImage({
+      bitmap: { width: 10, height: 10, data: new Uint8Array(400).fill(1) } as unknown as ImageBitmap,
+    });
+    const idB = assets.registerImage({
+      bitmap: { width: 10, height: 10, data: new Uint8Array(400).fill(2) } as unknown as ImageBitmap,
+    });
+    const idC = assets.registerImage({
+      bitmap: { width: 10, height: 10, data: new Uint8Array(400).fill(3) } as unknown as ImageBitmap,
+    });
+
+    const nodeA = createDefaultImageNode(idA, { id: 'a', width: 10, height: 10 });
+    const nodeB = createDefaultImageNode(idB, { id: 'b', x: 20, width: 10, height: 10 });
+    const nodeC = createDefaultImageNode(idC, { id: 'c', x: 40, width: 10, height: 10 });
+
+    const makeFrame = (visibleNodes: typeof nodeA[]): RenderFrame => ({
+      doc: createDefaultDocumentState({ nodes: [nodeA, nodeB, nodeC] }),
+      visibleNodes,
+      viewport: { zoom: 1, panX: 0, panY: 0, matrix: [1, 0, 0, 1, 0, 0], inverse: [1, 0, 0, 1, 0, 0] },
+      width: 200,
+      height: 200,
+      dpr: 1,
+      overlaysBefore: [],
+      overlaysAfter: [],
+      marqueeRect: null,
+      selectionOverlay: null,
+    });
+
+    // 1. Cross-frame LRU eviction: room for 2x 10x10 RGBA (800 bytes).
+    const backend = createWebGPUBackend({ sampleCount: 1, maxImageTextureBytes: 4 * 10 * 10 * 2 });
+    await backend.init(mock.canvas, assets, registry);
+
+    let destroyedBeforeSubmit = 0;
+    mock.device.queue.submit.mockImplementation(() => {
+      destroyedBeforeSubmit = mock.destroyedTextures.length;
+    });
+
+    backend.renderFrame(makeFrame([nodeA]));
+    backend.renderFrame(makeFrame([nodeB]));
+    expect(mock.destroyedTextures.length).toBe(0);
+
+    // Rendering C pushes total to 1200 > 800; A is evicted and destroyed AFTER submit.
+    backend.renderFrame(makeFrame([nodeC]));
+    expect(destroyedBeforeSubmit).toBe(0);
+    expect(mock.destroyedTextures.length).toBe(1);
+
+    // B and C stay cached without re-uploading
+    const writesAfterEvict = mock.writeTextureCalls.length;
+    backend.renderFrame(makeFrame([nodeB, nodeC]));
+    expect(mock.writeTextureCalls.length).toBe(writesAfterEvict);
+    expect(mock.destroyedTextures.length).toBe(1);
+
+    // 2. Single-frame burst exceeding budget: A, B, C all in one frame must NOT destroy bound textures pre-submit.
+    const mock2 = createMockGpuEnvironment();
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { gpu: mock2.navigatorGpu },
+      configurable: true,
+    });
+    let burstDestroyedBeforeSubmit = 0;
+    mock2.device.queue.submit.mockImplementation(() => {
+      burstDestroyedBeforeSubmit = mock2.destroyedTextures.length;
+    });
+    const backend2 = createWebGPUBackend({ sampleCount: 1, maxImageTextureBytes: 4 * 10 * 10 * 2 });
+    await backend2.init(mock2.canvas, assets, registry);
+    backend2.renderFrame(makeFrame([nodeA, nodeB, nodeC]));
+    expect(burstDestroyedBeforeSubmit).toBe(0);
+    expect(mock2.destroyedTextures.length).toBe(0);
+
+    backend.dispose();
+    backend2.dispose();
+    assets.clear();
+  });
 });

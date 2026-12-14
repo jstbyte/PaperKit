@@ -15,7 +15,15 @@ interface CachedImageTexture {
   readonly revision: number;
   readonly width: number;
   readonly height: number;
+  readonly byteSize: number;
 }
+
+/** Options for `WebGPUTextureCache`. */
+export interface WebGPUTextureCacheOptions {
+  readonly maxImageTextureBytes?: number;
+}
+
+const DEFAULT_MAX_IMAGE_TEXTURE_BYTES = 128 * 1024 * 1024;
 
 interface CachedMaskTexture {
   readonly texture: GPUTexture;
@@ -36,6 +44,7 @@ const MAX_INLINE_BITMAP_CACHE = 256;
  */
 export class WebGPUTextureCache {
   private readonly device: GPUDevice;
+  private readonly maxImageTextureBytes: number;
   private readonly images = new Map<string, CachedImageTexture>();
   private readonly masks = new Map<AssetId, CachedMaskTexture>();
   private readonly featheredMasks = new Map<string, CachedMaskTexture>();
@@ -45,14 +54,34 @@ export class WebGPUTextureCache {
   private nextFilterSeq = 1;
   private readonly trackedLuts: GPUTexture[] = [];
   private readonly bindGroups = new Map<string, GPUBindGroup>();
+  private readonly frameUsedKeys = new Set<string>();
+  private readonly pendingDestroy: GPUTexture[] = [];
+  private totalImageBytes = 0;
 
   readonly defaultMaskTex: GPUTexture;
   readonly identityLutTex: GPUTexture;
 
-  constructor(device: GPUDevice) {
+  constructor(device: GPUDevice, options: WebGPUTextureCacheOptions = {}) {
     this.device = device;
+    this.maxImageTextureBytes = Math.max(
+      0,
+      options.maxImageTextureBytes ?? DEFAULT_MAX_IMAGE_TEXTURE_BYTES,
+    );
     this.defaultMaskTex = this.createRgbaTexture(1, 1, new Uint8Array([255, 255, 255, 255]));
     this.identityLutTex = this.createRgbaTexture(256, 1, buildFilterLut([]));
+  }
+
+  /** Begin tracking image textures referenced during the active frame. */
+  beginFrame(): void {
+    this.frameUsedKeys.clear();
+  }
+
+  /** Destroy any evicted textures whose frame submission has completed. */
+  endFrame(): void {
+    for (const tex of this.pendingDestroy) {
+      tex.destroy();
+    }
+    this.pendingDestroy.length = 0;
   }
 
   private createRgbaTexture(width: number, height: number, data: Uint8Array): GPUTexture {
@@ -124,28 +153,49 @@ export class WebGPUTextureCache {
 
     const cached = this.images.get(imgKey);
     if (cached && cached.revision === asset.revision) {
+      this.images.delete(imgKey);
+      this.images.set(imgKey, cached);
+      this.frameUsedKeys.add(imgKey);
       return cached;
     }
 
     // Evict any stale-revision resolution entries for this assetId
     for (const [k, prev] of Array.from(this.images.entries())) {
       if (prev.assetId === assetId && prev.revision !== asset.revision) {
-        prev.texture.destroy();
+        this.totalImageBytes -= prev.byteSize;
         this.images.delete(k);
+        this.pendingDestroy.push(prev.texture);
         this.invalidateBindGroupsForAsset(assetId);
       }
     }
 
     const tex = this.uploadBitmapToNewTexture(chosenBitmap);
+    const byteSize = w * h * 4;
     const entry: CachedImageTexture = {
       assetId,
       texture: tex,
       revision: asset.revision,
       width: w,
       height: h,
+      byteSize,
     };
     this.images.set(imgKey, entry);
+    this.totalImageBytes += byteSize;
+    this.frameUsedKeys.add(imgKey);
+    this.evictOverBudget();
     return entry;
+  }
+
+  private evictOverBudget(): void {
+    if (this.totalImageBytes <= this.maxImageTextureBytes) return;
+    for (const [k, entry] of Array.from(this.images.entries())) {
+      if (this.totalImageBytes <= this.maxImageTextureBytes) break;
+      if (this.frameUsedKeys.has(k)) continue;
+      this.images.delete(k);
+      this.totalImageBytes -= entry.byteSize;
+      this.invalidateBindGroupsForImage(entry.assetId, entry.revision, entry.width, entry.height);
+      this.pendingDestroy.push(entry.texture);
+    }
   }
 
   /** Retrieve or upload a `GPUTexture` for an inline `BitmapLike` (used by overlays). */
@@ -327,6 +377,7 @@ export class WebGPUTextureCache {
   invalidateAsset(assetId: AssetId): void {
     for (const [k, img] of Array.from(this.images.entries())) {
       if (img.assetId === assetId) {
+        this.totalImageBytes -= img.byteSize;
         img.texture.destroy();
         this.images.delete(k);
       }
@@ -345,6 +396,20 @@ export class WebGPUTextureCache {
     this.invalidateBindGroupsForAsset(assetId);
   }
 
+  private invalidateBindGroupsForImage(
+    assetId: AssetId,
+    revision: number,
+    width: number,
+    height: number,
+  ): void {
+    const prefix = `${assetId}:${revision}:${width}x${height}:`;
+    for (const key of Array.from(this.bindGroups.keys())) {
+      if (key.startsWith(prefix)) {
+        this.bindGroups.delete(key);
+      }
+    }
+  }
+
   private invalidateBindGroupsForAsset(assetId: AssetId): void {
     for (const key of Array.from(this.bindGroups.keys())) {
       if (key.split(':').includes(assetId)) {
@@ -355,6 +420,7 @@ export class WebGPUTextureCache {
 
   /** Destroy every cached GPU texture. */
   dispose(): void {
+    this.endFrame();
     for (const entry of this.images.values()) entry.texture.destroy();
     for (const entry of this.masks.values()) entry.texture.destroy();
     for (const entry of this.featheredMasks.values()) entry.texture.destroy();
@@ -366,6 +432,8 @@ export class WebGPUTextureCache {
     this.trackedLuts.length = 0;
     this.inlineBitmaps.clear();
     this.bindGroups.clear();
+    this.frameUsedKeys.clear();
+    this.totalImageBytes = 0;
     this.defaultMaskTex.destroy();
     this.identityLutTex.destroy();
   }

@@ -51,6 +51,7 @@ export interface WebGPUBackendOptions {
   readonly sampleCount?: 1 | 4;
   readonly powerPreference?: GPUPowerPreference;
   readonly clearColor?: ClearColorInput;
+  readonly maxImageTextureBytes?: number;
 }
 
 const BUF_COPY_DST = typeof GPUBufferUsage !== 'undefined' ? GPUBufferUsage.COPY_DST : 0x0008;
@@ -280,7 +281,9 @@ export class WebGPUBackend implements RenderBackend {
       ctxState.format,
       ctxState.sampleCount,
     );
-    this.textures = new WebGPUTextureCache(ctxState.device);
+    this.textures = new WebGPUTextureCache(ctxState.device, {
+      maxImageTextureBytes: this.options.maxImageTextureBytes,
+    });
     this.vectors = new WebGPUVectorBufferCache(ctxState.device);
     this.allocateUniformBuffer(this.uniformCapacity);
   }
@@ -370,6 +373,7 @@ export class WebGPUBackend implements RenderBackend {
 
     this.drawQueue.length = 0;
     this.vectors.beginTransientFrame();
+    this.textures.beginFrame();
     this.nodeAssetMap.clear();
     let slot = 0;
 
@@ -1017,6 +1021,7 @@ export class WebGPUBackend implements RenderBackend {
 
     pass.end();
     this.ctxState.device.queue.submit([encoder.finish()]);
+    this.textures.endFrame();
   }
 
   private getCachedRectStrokeMesh(

@@ -53,7 +53,10 @@ import {
 export interface WebGLBackendOptions {
   readonly antialias?: boolean;
   readonly clearColor?: ClearColorInput;
+  readonly maxImageTextureBytes?: number;
 }
+
+const DEFAULT_MAX_IMAGE_TEXTURE_BYTES = 128 * 1024 * 1024;
 
 interface GlMeshBuffers {
   readonly vbo: WebGLBuffer;
@@ -67,6 +70,8 @@ interface GlTexEntry {
   readonly revision: number;
   readonly width?: number;
   readonly height?: number;
+  readonly byteSize?: number;
+  lastUsedFrame?: number;
 }
 
 const MAX_INLINE_BITMAP_CACHE = 256;
@@ -184,6 +189,8 @@ export class WebGLBackend implements RenderBackend {
   private lutTextures = new WeakMap<readonly FilterEffect[], WebGLTexture>();
   private readonly trackedLuts: WebGLTexture[] = [];
   private inlineBitmaps = new Map<BitmapLike, WebGLTexture>();
+  private totalImageBytes = 0;
+  private frameSeq = 0;
 
   private quadVbo: WebGLBuffer | null = null;
   private quadIbo: WebGLBuffer | null = null;
@@ -363,10 +370,14 @@ export class WebGLBackend implements RenderBackend {
 
     const cached = this.imageTextures.get(imgKey);
     if (cached && cached.revision === asset.revision) {
+      cached.lastUsedFrame = this.frameSeq;
+      this.imageTextures.delete(imgKey);
+      this.imageTextures.set(imgKey, cached);
       return cached.texture;
     }
     for (const [k, prev] of Array.from(this.imageTextures.entries())) {
       if (prev.assetId === assetId && prev.revision !== asset.revision) {
+        this.totalImageBytes -= prev.byteSize ?? 0;
         gl.deleteTexture(prev.texture);
         this.imageTextures.delete(k);
       }
@@ -374,13 +385,31 @@ export class WebGLBackend implements RenderBackend {
 
     const tex = this.uploadBitmapToNewTexture(chosenBitmap);
     if (!tex) return null;
+    const byteSize = w * h * 4;
     this.imageTextures.set(imgKey, {
       assetId,
       texture: tex,
       revision: asset.revision,
       width: w,
       height: h,
+      byteSize,
+      lastUsedFrame: this.frameSeq,
     });
+    this.totalImageBytes += byteSize;
+
+    const maxBytes = Math.max(
+      0,
+      this.options.maxImageTextureBytes ?? DEFAULT_MAX_IMAGE_TEXTURE_BYTES,
+    );
+    if (this.totalImageBytes > maxBytes) {
+      for (const [k, entry] of Array.from(this.imageTextures.entries())) {
+        if (this.totalImageBytes <= maxBytes) break;
+        if (entry.lastUsedFrame === this.frameSeq) continue;
+        gl.deleteTexture(entry.texture);
+        this.imageTextures.delete(k);
+        this.totalImageBytes -= entry.byteSize ?? 0;
+      }
+    }
     return tex;
   }
 
@@ -486,6 +515,7 @@ export class WebGLBackend implements RenderBackend {
     }
 
     const gl = this.ctxState.gl;
+    this.frameSeq++;
     const pixelW = Math.max(1, Math.round(frame.width * frame.dpr));
     const pixelH = Math.max(1, Math.round(frame.height * frame.dpr));
     if (this.canvas.width !== pixelW) this.canvas.width = pixelW;
@@ -1132,6 +1162,7 @@ export class WebGLBackend implements RenderBackend {
     for (const id of targets) {
       for (const [k, img] of Array.from(this.imageTextures.entries())) {
         if (img.assetId === id) {
+          this.totalImageBytes -= img.byteSize ?? 0;
           gl.deleteTexture(img.texture);
           this.imageTextures.delete(k);
         }
@@ -1181,6 +1212,8 @@ export class WebGLBackend implements RenderBackend {
     this.trackedMeshes.length = 0;
     this.nodeAssetMap.clear();
     this.imageTextures.clear();
+    this.totalImageBytes = 0;
+    this.frameSeq = 0;
     this.maskTextures.clear();
     this.featheredMasks.clear();
     this.trackedLuts.length = 0;

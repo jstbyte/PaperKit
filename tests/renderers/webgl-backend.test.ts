@@ -513,4 +513,63 @@ describe('WebGLBackend', () => {
     backend.dispose();
     assets.clear();
   });
+
+  it('enforces maxImageTextureBytes LRU budget across frames without mid-frame texture deletion', async () => {
+    const mock = createMockWebGL2Context();
+    const assets = new AssetStore();
+    const registry = new NodeTypeRegistry();
+    const idA = assets.registerImage({
+      bitmap: { width: 10, height: 10, data: new Uint8Array(400).fill(1) } as unknown as ImageBitmap,
+    });
+    const idB = assets.registerImage({
+      bitmap: { width: 10, height: 10, data: new Uint8Array(400).fill(2) } as unknown as ImageBitmap,
+    });
+    const idC = assets.registerImage({
+      bitmap: { width: 10, height: 10, data: new Uint8Array(400).fill(3) } as unknown as ImageBitmap,
+    });
+
+    const nodeA = createDefaultImageNode(idA, { id: 'a', width: 10, height: 10 });
+    const nodeB = createDefaultImageNode(idB, { id: 'b', x: 20, width: 10, height: 10 });
+    const nodeC = createDefaultImageNode(idC, { id: 'c', x: 40, width: 10, height: 10 });
+
+    const makeFrame = (visibleNodes: typeof nodeA[]): RenderFrame => ({
+      doc: createDefaultDocumentState({ nodes: [nodeA, nodeB, nodeC] }),
+      visibleNodes,
+      viewport: { zoom: 1, panX: 0, panY: 0, matrix: [1, 0, 0, 1, 0, 0], inverse: [1, 0, 0, 1, 0, 0] },
+      width: 200,
+      height: 200,
+      dpr: 1,
+      overlaysBefore: [],
+      overlaysAfter: [],
+      marqueeRect: null,
+      selectionOverlay: null,
+    });
+
+    const backend = createWebGLBackend({ maxImageTextureBytes: 4 * 10 * 10 * 2 });
+    await backend.init(mock.canvas, assets, registry);
+
+    backend.renderFrame(makeFrame([nodeA]));
+    backend.renderFrame(makeFrame([nodeB]));
+    expect(mock.deletedTextures.length).toBe(0);
+
+    backend.renderFrame(makeFrame([nodeC]));
+    expect(mock.deletedTextures.length).toBe(1);
+
+    // B and C stay cached without re-uploading
+    const uploadsAfterEvict = mock.texImageCalls.length;
+    backend.renderFrame(makeFrame([nodeB, nodeC]));
+    expect(mock.texImageCalls.length).toBe(uploadsAfterEvict);
+    expect(mock.deletedTextures.length).toBe(1);
+
+    // Same-frame burst exceeding budget keeps all active textures alive during that frame
+    const mock2 = createMockWebGL2Context();
+    const backend2 = createWebGLBackend({ maxImageTextureBytes: 4 * 10 * 10 * 2 });
+    await backend2.init(mock2.canvas, assets, registry);
+    backend2.renderFrame(makeFrame([nodeA, nodeB, nodeC]));
+    expect(mock2.deletedTextures.length).toBe(0);
+
+    backend.dispose();
+    backend2.dispose();
+    assets.clear();
+  });
 });
