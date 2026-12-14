@@ -35,7 +35,7 @@ export function batch(fn: () => void): void {
 }
 
 /** Lightweight synchronous reactive container with batch coalescing. */
-export class Observable<T> implements ReadonlyObservable<T>, BatchTarget {
+export class Observable<T> implements ReadonlyObservable<T> {
   private value: T;
   private readonly listeners = new Set<(value: T) => void>();
 

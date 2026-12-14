@@ -13,7 +13,7 @@ import {
 import { dist, type Point2D } from '../utils/geo.ts';
 import { computePathBounds, type PathCommand } from '../utils/path.ts';
 
-declare module '../core/plugins/types.ts' {
+declare module 'paperkit/core' {
   interface PaperKitCommandMap {
     'pen.setMode': (mode: 'pen.bezier' | 'pen.freehand' | null) => void;
     'pen.setStyle': (style: {

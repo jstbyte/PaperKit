@@ -44,21 +44,27 @@ Normal `backend.dispose()` calls do **not** trigger `onDeviceLost`.
 
 ---
 
-## Multi-Page Vector PDF Export (`exportDocumentPdf`)
+## Multi-Page Vector PDF Export & Lossless Round-Trip (`exportDocumentPdf` / `importDocumentPdf`)
 
 ```ts
-import { exportDocumentPdf } from 'paperkit/export';
+import { exportDocumentPdf, importDocumentPdf } from 'paperkit/export';
 
 const pdfBytes = await exportDocumentPdf(engine.doc.state$.get(), engine.assets, {
   registry: engine.nodes,
   includeBackground: true,
+  imageFormat: 'auto',   // 'auto' embeds opaque photos via JPEG, transparent assets via compressed PNG
+  imageQuality: 0.88,
+  embedMetadata: true,   // embeds lossless PaperKit document JSON + original uncropped CoW assets
 });
+
+const importedDoc = await importDocumentPdf(pdfBytes, freshAssets);
 ```
 
 Requires optional peer dependency `pdf-lib`:
 - Creates one PDF page per `PageSurface` in `'paged'` mode (or one union-bounds page in `'infinite'` mode) sized in exact typographic points via `pxToPt(px, doc.dpi)`.
 - Emits native PDF vector operators (`m`, `l`, `c`, `h`, `f`/`S`/`B`) for `PathNode`, `ShapeNode`, and `CustomNode.computeLocalPath` — vectors are never rasterized.
-- Embeds filtered/cropped/masked `ImageNode` PNGs with separate fill (`ca`) and stroke (`CA`) alpha graphics states and recursive `GroupNode` transforms.
+- Encodes `ImageNode`s with `imageFormat: 'auto' | 'png' | 'jpeg'` (JPEG via `OffscreenCanvas` for opaque photos when available, deflate-compressed PNGs via Web `CompressionStream` otherwise) and deduplicates identical rendered instances across the PDF.
+- When `embedMetadata: true`, attaches `paperkit-document.json`, `paperkit-assets-manifest.json`, and original uncropped/unfiltered assets inside the PDF so `importDocumentPdf` can reconstruct all layers, crops, LUT filters, masks, homographies, Bezier paths, groups, pages, and DPI with zero loss (plain external PDFs without metadata fall back to `PageSurface` reconstruction at `options.dpi`).
 
 ---
 

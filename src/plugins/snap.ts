@@ -5,7 +5,7 @@ import type { PluginDefinition } from '../core/plugins/types.ts';
 import type { OverlayPrimitive } from '../core/render/types.ts';
 import type { Rect2D } from '../utils/geo.ts';
 
-declare module '../core/plugins/types.ts' {
+declare module 'paperkit/core' {
   interface PaperKitCommandMap {
     'snap.getEnabled': () => boolean;
     'snap.setEnabled': (enabled: boolean) => void;

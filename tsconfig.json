@@ -5,6 +5,9 @@
     "module": "ESNext",
     "moduleResolution": "bundler",
     "types": ["node", "vitest/globals", "@webgpu/types"],
+    "paths": {
+      "paperkit/core": ["./src/core/index.ts"]
+    },
     "allowImportingTsExtensions": true,
     "verbatimModuleSyntax": true,
     "moduleDetection": "force",

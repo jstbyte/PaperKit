@@ -1,5 +1,6 @@
 import type * as PdfLibModule from 'pdf-lib';
 import type { AssetStore } from '../core/assets/asset-store.ts';
+import { serializeDocument } from '../core/document/codec.ts';
 import { NodeTypeRegistry } from '../core/document/node-registry.ts';
 import {
   computeNodesBounds,
@@ -24,122 +25,61 @@ import { parseColor } from '../utils/color.ts';
 import { composeNodeMatrix, type Mat2D } from '../utils/matrix.ts';
 import { scalePathCommands, type PathCommand } from '../utils/path.ts';
 import { pxToPt } from '../utils/units.ts';
+import {
+  PAPERKIT_DOCUMENT_ATTACHMENT,
+  PAPERKIT_MANIFEST_ATTACHMENT,
+  type EmbeddedImageEntry,
+  type EmbeddedMaskEntry,
+  type PdfEmbeddedManifest,
+} from './pdf-metadata.ts';
+import { encodeRgbaPng } from './png-codec.ts';
 
 /** Options for `exportDocumentPdf`. */
 export interface PdfExportOptions {
   readonly pageIds?: readonly string[];
   readonly registry?: NodeTypeRegistry;
   readonly includeBackground?: boolean;
+  /** Preferred raster image encoding inside PDF (`'auto'` uses JPEG for opaque photos when `OffscreenCanvas` is available). Default `'auto'`. */
+  readonly imageFormat?: 'auto' | 'png' | 'jpeg';
+  /** JPEG encoding quality `[0..1]`. Default `0.88`. */
+  readonly imageQuality?: number;
+  /** Embed serialized PaperKit document JSON and original CoW assets inside the PDF for lossless `importDocumentPdf`. Default `false`. */
+  readonly embedMetadata?: boolean;
 }
 
-// ---------------------------------------------------------------------------
-// Pure-TypeScript RGBA -> PNG encoder (works in Node, Workers, and Browsers)
-// ---------------------------------------------------------------------------
-
-const CRC_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) {
-      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    }
-    table[n] = c >>> 0;
-  }
-  return table;
-})();
-
-function crc32(bytes: Uint8Array): number {
-  let c = 0xffffffff;
-  for (let i = 0; i < bytes.length; i++) {
-    c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
-  }
-  return (c ^ 0xffffffff) >>> 0;
+interface EncodedPdfImage {
+  readonly format: 'png' | 'jpeg';
+  readonly bytes: Uint8Array;
 }
 
-function adler32(bytes: Uint8Array): number {
-  let s1 = 1;
-  let s2 = 0;
-  for (let i = 0; i < bytes.length; i++) {
-    s1 = (s1 + bytes[i]) % 65521;
-    s2 = (s2 + s1) % 65521;
+function isRgbaOpaque(rgba: Uint8Array): boolean {
+  for (let i = 3; i < rgba.length; i += 4) {
+    if (rgba[i] !== 255) return false;
   }
-  return ((s2 << 16) | s1) >>> 0;
+  return true;
 }
 
-function writeUint32BE(buf: Uint8Array, offset: number, val: number): void {
-  buf[offset] = (val >>> 24) & 0xff;
-  buf[offset + 1] = (val >>> 16) & 0xff;
-  buf[offset + 2] = (val >>> 8) & 0xff;
-  buf[offset + 3] = val & 0xff;
-}
-
-function makePngChunk(type: string, data: Uint8Array): Uint8Array {
-  const out = new Uint8Array(12 + data.length);
-  writeUint32BE(out, 0, data.length);
-  out[4] = type.charCodeAt(0);
-  out[5] = type.charCodeAt(1);
-  out[6] = type.charCodeAt(2);
-  out[7] = type.charCodeAt(3);
-  out.set(data, 8);
-  writeUint32BE(out, 8 + data.length, crc32(out.subarray(4, 8 + data.length)));
-  return out;
-}
-
-function encodeRgbaPng(width: number, height: number, rgba: Uint8Array): Uint8Array {
-  const stride = width * 4 + 1;
-  const raw = new Uint8Array(stride * height);
-  for (let y = 0; y < height; y++) {
-    raw[y * stride] = 0;
-    raw.set(rgba.subarray(y * width * 4, (y + 1) * width * 4), y * stride + 1);
+async function encodeJpegFromRgba(
+  width: number,
+  height: number,
+  rgba: Uint8Array,
+  quality: number,
+): Promise<Uint8Array | null> {
+  if (typeof OffscreenCanvas === 'undefined' || typeof ImageData === 'undefined') {
+    return null;
   }
-
-  // Zlib stream with stored (uncompressed) deflate blocks
-  const blockCount = Math.max(1, Math.ceil(raw.length / 65535));
-  const zlibData = new Uint8Array(2 + raw.length + blockCount * 5 + 4);
-  zlibData[0] = 0x78;
-  zlibData[1] = 0x01;
-  let pos = 2;
-  let srcOff = 0;
-  for (let b = 0; b < blockCount; b++) {
-    const len = Math.min(65535, raw.length - srcOff);
-    const isLast = b === blockCount - 1 ? 1 : 0;
-    zlibData[pos++] = isLast;
-    zlibData[pos++] = len & 0xff;
-    zlibData[pos++] = (len >>> 8) & 0xff;
-    const nlen = ~len & 0xffff;
-    zlibData[pos++] = nlen & 0xff;
-    zlibData[pos++] = (nlen >>> 8) & 0xff;
-    zlibData.set(raw.subarray(srcOff, srcOff + len), pos);
-    pos += len;
-    srcOff += len;
+  try {
+    const canvas = new OffscreenCanvas(width, height);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    const clamped = new Uint8ClampedArray(rgba.byteLength);
+    clamped.set(rgba);
+    ctx.putImageData(new ImageData(clamped, width, height), 0, 0);
+    const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality });
+    return new Uint8Array(await blob.arrayBuffer());
+  } catch {
+    return null;
   }
-  writeUint32BE(zlibData, pos, adler32(raw));
-
-  const ihdr = new Uint8Array(13);
-  writeUint32BE(ihdr, 0, width);
-  writeUint32BE(ihdr, 4, height);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 6; // RGBA
-  ihdr[10] = 0;
-  ihdr[11] = 0;
-  ihdr[12] = 0;
-
-  const sig = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
-  const ihdrChunk = makePngChunk('IHDR', ihdr);
-  const idatChunk = makePngChunk('IDAT', zlibData);
-  const iendChunk = makePngChunk('IEND', new Uint8Array(0));
-
-  const total = sig.length + ihdrChunk.length + idatChunk.length + iendChunk.length;
-  const png = new Uint8Array(total);
-  let off = 0;
-  png.set(sig, off);
-  off += sig.length;
-  png.set(ihdrChunk, off);
-  off += ihdrChunk.length;
-  png.set(idatChunk, off);
-  off += idatChunk.length;
-  png.set(iendChunk, off);
-  return png;
 }
 
 function applyCropRgba(
@@ -207,10 +147,12 @@ function applyMaskAndBackgroundRgba(
   }
 }
 
-async function rasterizeImageNodeToPng(
+async function rasterizeImageNode(
   node: ImageNode,
   assets: AssetStore,
-): Promise<Uint8Array | null> {
+  imageFormat: 'auto' | 'png' | 'jpeg',
+  imageQuality: number,
+): Promise<EncodedPdfImage | null> {
   const asset = assets.getImage(node.assetId);
   if (!asset || asset.width <= 0 || asset.height <= 0) return null;
 
@@ -223,7 +165,23 @@ async function rasterizeImageNodeToPng(
       applyLutToRgba(cropped.data, lut, saturation);
     }
     applyMaskAndBackgroundRgba(cropped.data, cropped.width, cropped.height, node, assets);
-    return encodeRgbaPng(cropped.width, cropped.height, cropped.data);
+    const wantsJpeg =
+      imageFormat === 'jpeg' || (imageFormat === 'auto' && isRgbaOpaque(cropped.data));
+    if (wantsJpeg) {
+      const jpegBytes = await encodeJpegFromRgba(
+        cropped.width,
+        cropped.height,
+        cropped.data,
+        imageQuality,
+      );
+      if (jpegBytes) {
+        return { format: 'jpeg', bytes: jpegBytes };
+      }
+    }
+    return {
+      format: 'png',
+      bytes: await encodeRgbaPng(cropped.width, cropped.height, cropped.data),
+    };
   }
 
   if (typeof OffscreenCanvas !== 'undefined') {
@@ -245,7 +203,8 @@ async function rasterizeImageNodeToPng(
         sw,
         sh,
       );
-      if (node.filters.length > 0 || node.mask || node.backgroundColor) {
+      let opaque = false;
+      if (node.filters.length > 0 || node.mask || node.backgroundColor || imageFormat === 'auto') {
         const imgData = ctx.getImageData(0, 0, sw, sh);
         if (node.filters.length > 0) {
           const lut = buildFilterLut(node.filters);
@@ -253,11 +212,59 @@ async function rasterizeImageNodeToPng(
           applyLutToRgba(imgData.data, lut, saturation);
         }
         const buf = new Uint8Array(imgData.data.buffer, imgData.data.byteOffset, imgData.data.byteLength);
-        applyMaskAndBackgroundRgba(buf, sw, sh, node, assets);
-        ctx.putImageData(imgData, 0, 0);
+        if (node.mask || node.backgroundColor) {
+          applyMaskAndBackgroundRgba(buf, sw, sh, node, assets);
+        }
+        if (node.filters.length > 0 || node.mask || node.backgroundColor) {
+          ctx.putImageData(imgData, 0, 0);
+        }
+        opaque = isRgbaOpaque(buf);
       }
+
+      const wantsJpeg = imageFormat === 'jpeg' || (imageFormat === 'auto' && opaque);
+      const mimeType = wantsJpeg ? 'image/jpeg' : 'image/png';
+      const blob = await canvas.convertToBlob({
+        type: mimeType,
+        quality: wantsJpeg ? imageQuality : undefined,
+      });
+      return {
+        format: wantsJpeg ? 'jpeg' : 'png',
+        bytes: new Uint8Array(await blob.arrayBuffer()),
+      };
+    }
+  }
+
+  return null;
+}
+
+async function readAssetRawPng(
+  assets: AssetStore,
+  assetId: string,
+): Promise<{ readonly bytes: Uint8Array; readonly width: number; readonly height: number } | null> {
+  const asset = assets.getImage(assetId);
+  if (!asset || asset.width <= 0 || asset.height <= 0) return null;
+
+  const bmpData = (asset.bitmap as unknown as { data?: Uint8Array | Uint8ClampedArray }).data;
+  if (bmpData && bmpData.length >= asset.width * asset.height * 4) {
+    const rgba = new Uint8Array(bmpData.subarray(0, asset.width * asset.height * 4));
+    return {
+      width: asset.width,
+      height: asset.height,
+      bytes: await encodeRgbaPng(asset.width, asset.height, rgba),
+    };
+  }
+
+  if (typeof OffscreenCanvas !== 'undefined') {
+    const canvas = new OffscreenCanvas(asset.width, asset.height);
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.drawImage(asset.bitmap as unknown as CanvasImageSource, 0, 0);
       const blob = await canvas.convertToBlob({ type: 'image/png' });
-      return new Uint8Array(await blob.arrayBuffer());
+      return {
+        width: asset.width,
+        height: asset.height,
+        bytes: new Uint8Array(await blob.arrayBuffer()),
+      };
     }
   }
 
@@ -585,6 +592,8 @@ export async function exportDocumentPdf(
       if (imgNode.width > 0 && imgNode.height > 0) {
         const imgAsset = assets.getImage(imgNode.assetId);
         const maskAsset = imgNode.mask ? assets.getMask(imgNode.mask.assetId) : undefined;
+        const imageFormat = options.imageFormat ?? 'auto';
+        const imageQuality = Math.max(0.1, Math.min(1, options.imageQuality ?? 0.88));
         const cacheKey = JSON.stringify([
           imgNode.assetId,
           imgAsset?.revision ?? 0,
@@ -593,12 +602,22 @@ export async function exportDocumentPdf(
           maskAsset?.revision ?? 0,
           imgNode.backgroundColor ?? null,
           imgNode.filters,
+          imageFormat,
+          imageQuality,
         ]);
         let embedded = embeddedImageCache.get(cacheKey);
         if (!embedded) {
-          const png = await rasterizeImageNodeToPng(imgNode, assets);
-          if (png) {
-            embedded = await pdfDoc.embedPng(png);
+          const encoded = await rasterizeImageNode(
+            imgNode,
+            assets,
+            imageFormat,
+            imageQuality,
+          );
+          if (encoded) {
+            embedded =
+              encoded.format === 'jpeg'
+                ? await pdfDoc.embedJpg(encoded.bytes)
+                : await pdfDoc.embedPng(encoded.bytes);
             embeddedImageCache.set(cacheKey, embedded);
           }
         }
@@ -709,6 +728,79 @@ export async function exportDocumentPdf(
     }
 
     page.pushOperators(popGraphicsState());
+  }
+
+  if (options.embedMetadata) {
+    const encoder = new TextEncoder();
+    const docJson = JSON.stringify(serializeDocument(doc));
+    await pdfDoc.attach(encoder.encode(docJson), PAPERKIT_DOCUMENT_ATTACHMENT, {
+      mimeType: 'application/json',
+      description: 'PaperKit serialized document state',
+    });
+
+    const assetIds = new Set<string>();
+    for (const node of doc.nodes) {
+      for (const id of registry.collectAssetIds(node)) {
+        assetIds.add(id);
+      }
+    }
+
+    const imageEntries: EmbeddedImageEntry[] = [];
+    const maskEntries: EmbeddedMaskEntry[] = [];
+    let imgIdx = 0;
+    let maskIdx = 0;
+
+    for (const assetId of assetIds) {
+      const imgAsset = assets.getImage(assetId);
+      if (imgAsset) {
+        const rawPng = await readAssetRawPng(assets, assetId);
+        if (rawPng) {
+          const fileName = `paperkit-asset-${imgIdx++}.png`;
+          await pdfDoc.attach(rawPng.bytes, fileName, {
+            mimeType: 'image/png',
+            description: `PaperKit original image asset ${assetId}`,
+          });
+          imageEntries.push({
+            id: imgAsset.id,
+            fileName,
+            width: rawPng.width,
+            height: rawPng.height,
+            mimeType: imgAsset.mimeType,
+            name: imgAsset.name,
+          });
+        }
+        continue;
+      }
+
+      const maskAsset = assets.getMask(assetId);
+      if (maskAsset) {
+        const fileName = `paperkit-mask-${maskIdx++}.bin`;
+        await pdfDoc.attach(maskAsset.data, fileName, {
+          mimeType: 'application/octet-stream',
+          description: `PaperKit alpha mask asset ${assetId}`,
+        });
+        maskEntries.push({
+          id: maskAsset.id,
+          fileName,
+          width: maskAsset.width,
+          height: maskAsset.height,
+        });
+      }
+    }
+
+    const manifest: PdfEmbeddedManifest = {
+      version: 1,
+      images: imageEntries,
+      masks: maskEntries,
+    };
+    await pdfDoc.attach(
+      encoder.encode(JSON.stringify(manifest)),
+      PAPERKIT_MANIFEST_ATTACHMENT,
+      {
+        mimeType: 'application/json',
+        description: 'PaperKit embedded assets manifest',
+      },
+    );
   }
 
   return pdfDoc.save();

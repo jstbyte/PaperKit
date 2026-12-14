@@ -27,7 +27,7 @@ function scaleGroupChildren(
 }
 import type { PluginDefinition } from '../core/plugins/types.ts';
 
-declare module '../core/plugins/types.ts' {
+declare module 'paperkit/core' {
   interface PaperKitCommandMap {
     'node.resize': (id: string, width: number, height: number) => void;
     'node.setStroke': (id: string, stroke: StrokeStyle | null) => void;

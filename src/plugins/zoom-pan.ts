@@ -1,7 +1,7 @@
 import type { PluginDefinition } from '../core/plugins/types.ts';
 import { computeNodesBounds } from '../core/document/types.ts';
 
-declare module '../core/plugins/types.ts' {
+declare module 'paperkit/core' {
   interface PaperKitCommandMap {
     'zoom.in': () => void;
     'zoom.out': () => void;

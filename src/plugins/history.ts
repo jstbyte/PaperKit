@@ -1,6 +1,6 @@
 import type { PluginDefinition } from '../core/plugins/types.ts';
 
-declare module '../core/plugins/types.ts' {
+declare module 'paperkit/core' {
   interface PaperKitCommandMap {
     'history.undo': () => boolean;
     'history.redo': () => boolean;

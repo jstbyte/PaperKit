@@ -42,7 +42,7 @@ PaperKit enforces strict downward dependencies:
 If you add a new public module or plugin:
 1. Add its entry to `exports` in [package.json](../package.json) (`types` + `import`).
 2. Add the matching entry to [tsdown.config.ts](../tsdown.config.ts).
-3. Export commands via `declare module '../core/plugins/types.ts'` augmentation on `PaperKitCommandMap`.
+3. Export commands via `declare module 'paperkit/core'` augmentation on `PaperKitCommandMap`.
 4. Register all DOM listeners/overlays/shortcuts/timers via `ctx.onDom`, `ctx.render.registerOverlay`, `ctx.shortcuts.register`, or `ctx.track` so `PaperEngine` tears down cleanly in LIFO order.
 5. Update matching documentation in `docs/`.
 
@@ -75,6 +75,7 @@ pnpm run lint
 pnpm run build
 pnpm run verify:exports
 pnpm run verify:strip-webgl
+pnpm run docs:api
 ```
 
 ---

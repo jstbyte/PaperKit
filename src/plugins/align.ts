@@ -18,7 +18,7 @@ export type AlignTarget =
   | 'bottom'
   | 'center';
 
-declare module '../core/plugins/types.ts' {
+declare module 'paperkit/core' {
   interface PaperKitCommandMap {
     'node.align': (target: AlignTarget, ids?: readonly string[]) => void;
   }

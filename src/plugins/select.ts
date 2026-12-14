@@ -5,7 +5,7 @@ import {
 } from '../core/document/types.ts';
 import type { PluginDefinition } from '../core/plugins/types.ts';
 
-declare module '../core/plugins/types.ts' {
+declare module 'paperkit/core' {
   interface PaperKitCommandMap {
     'select.all': () => void;
     'select.clear': () => void;

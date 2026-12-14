@@ -2,7 +2,7 @@ import type { PageSurface } from '../core/document/types.ts';
 import type { PluginDefinition } from '../core/plugins/types.ts';
 import type { OverlayPrimitive } from '../core/render/types.ts';
 
-declare module '../core/plugins/types.ts' {
+declare module 'paperkit/core' {
   interface PaperKitCommandMap {
     'surface.setMode': (mode: 'paged' | 'infinite') => void;
     'surface.addPage': (overrides?: Partial<PageSurface>) => PageSurface;

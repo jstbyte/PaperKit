@@ -2,7 +2,7 @@ import type { CropRect, ImageNode } from '../core/document/types.ts';
 import type { PluginDefinition } from '../core/plugins/types.ts';
 import { computeHomography, type Point2D } from '../utils/geo.ts';
 
-declare module '../core/plugins/types.ts' {
+declare module 'paperkit/core' {
   interface PaperKitCommandMap {
     'edit.setCrop': (nodeId: string, crop: CropRect) => void;
     'edit.warpPerspective': (

@@ -16,7 +16,7 @@ import type { PluginDefinition } from '../core/plugins/types.ts';
 import { snapAngle, type Point2D, type Rect2D } from '../utils/geo.ts';
 import { composeNodeMatrix, transformPoint } from '../utils/matrix.ts';
 
-declare module '../core/plugins/types.ts' {
+declare module 'paperkit/core' {
   interface PaperKitCommandMap {
     'gestures.pointerDown': (e: PointerInputEvent) => void;
     'gestures.pointerMove': (e: PointerInputEvent) => void;

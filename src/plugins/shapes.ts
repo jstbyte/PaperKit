@@ -21,7 +21,7 @@ export interface CreateShapeOptions {
   readonly sides?: number;
 }
 
-declare module '../core/plugins/types.ts' {
+declare module 'paperkit/core' {
   interface PaperKitCommandMap {
     'shapes.create': (options: CreateShapeOptions) => ShapeNode;
     'shapes.setDrawShape': (shape: ShapeKind) => void;

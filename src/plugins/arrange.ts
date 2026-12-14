@@ -17,7 +17,7 @@ export interface ArrangeOptions {
   readonly ids?: readonly string[];
 }
 
-declare module '../core/plugins/types.ts' {
+declare module 'paperkit/core' {
   interface PaperKitCommandMap {
     'layout.arrange': (options?: ArrangeOptions) => void;
   }

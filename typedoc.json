@@ -1,0 +1,19 @@
+{
+  "$schema": "https://typedoc.org/schema.json",
+  "entryPoints": [
+    "src/index.ts",
+    "src/core/index.ts",
+    "src/utils/index.ts",
+    "src/renderers/webgpu/index.ts",
+    "src/renderers/webgl/index.ts",
+    "src/plugins/index.ts",
+    "src/export/index.ts"
+  ],
+  "out": "docs/api",
+  "readme": "README.md",
+  "excludeInternal": true,
+  "excludePrivate": true,
+  "disableSources": true,
+  "skipErrorChecking": false,
+  "treatWarningsAsErrors": true
+}

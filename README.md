@@ -41,6 +41,7 @@ pnpm run lint                # ESLint + WebGL boundary check
 pnpm run build               # ESM + .d.ts multi-entry build (tsdown)
 pnpm run verify:exports      # Smoke-test every subpath in package.json "exports"
 pnpm run verify:strip-webgl  # Automated WebGL strippability gate
+pnpm run docs:api            # Generate API reference HTML into docs/api (TypeDoc)
 pnpm run verify              # Run full CI verification gate
 ```
 
