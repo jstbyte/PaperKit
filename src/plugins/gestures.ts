@@ -179,9 +179,14 @@ export function gesturesPlugin(
             const doc = ctx.doc.state$.get();
             let selected = getInteractiveSelectedNodes(doc);
             if (selected.length === 0) {
-              const hit = hitTestNodes(doc.nodes, [], mid, ctx.viewport.zoom, {
-                allowRotate: false,
-              });
+              const hit = hitTestNodes(
+                doc.nodes,
+                [],
+                mid,
+                ctx.viewport.zoom,
+                { allowRotate: false },
+                ctx.nodes,
+              );
               if (hit.kind === 'body') {
                 ctx.doc.setSelection([hit.nodeId]);
                 selected = getInteractiveSelectedNodes(ctx.doc.state$.get());
@@ -472,8 +477,10 @@ export function gesturesPlugin(
             const rad = (-orig.rotationDeg * Math.PI) / 180;
             const cos = Math.cos(rad);
             const sin = Math.sin(rad);
-            const dLocalX = dxWorld * cos - dyWorld * sin;
-            const dLocalY = dxWorld * sin + dyWorld * cos;
+            const rotX = dxWorld * cos - dyWorld * sin;
+            const rotY = dxWorld * sin + dyWorld * cos;
+            const dLocalX = orig.flipX ? -rotX : rotX;
+            const dLocalY = orig.flipY ? -rotY : rotY;
 
             let left = 0;
             let top = 0;
@@ -501,15 +508,7 @@ export function gesturesPlugin(
               else bottom = top + newH;
             }
 
-            const oldMat = composeNodeMatrix({
-              x: orig.x,
-              y: orig.y,
-              width: orig.width,
-              height: orig.height,
-              rotationDeg: orig.rotationDeg,
-              flipX: false,
-              flipY: false,
-            });
+            const oldMat = composeNodeMatrix(orig);
             const newCenterWorld = transformPoint(oldMat, {
               x: (left + right) / 2,
               y: (top + bottom) / 2,
@@ -562,13 +561,20 @@ export function gesturesPlugin(
             (node) => {
               const orig = byId.get(node.id);
               if (!orig) return node;
-              return {
+              const nextNode: SceneNode = {
                 ...orig,
                 x: left + (orig.x - ob.x) * sx,
                 y: top + (orig.y - ob.y) * sy,
                 width: Math.max(1, orig.width * sx),
                 height: Math.max(1, orig.height * sy),
               };
+              if (orig.kind === 'group' && 'children' in orig) {
+                return {
+                  ...nextNode,
+                  children: scaleGroupChildren(orig as GroupNode, sx, sy),
+                } as GroupNode;
+              }
+              return nextNode;
             },
             false,
           );
@@ -669,9 +675,13 @@ export function gesturesPlugin(
           altKey: ev.altKey,
         });
 
-        ctx.onDom(options.target, 'pointerdown', (ev) =>
-          onPointerDown(toPointerInput(ev as PointerEvent)),
-        );
+        ctx.onDom(options.target, 'pointerdown', (ev) => {
+          const pe = ev as PointerEvent;
+          (options.target as { setPointerCapture?: (id: number) => void }).setPointerCapture?.(
+            pe.pointerId,
+          );
+          onPointerDown(toPointerInput(pe));
+        });
         ctx.onDom(options.target, 'pointermove', (ev) =>
           onPointerMove(toPointerInput(ev as PointerEvent)),
         );

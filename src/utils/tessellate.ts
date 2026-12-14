@@ -847,14 +847,16 @@ function dashPolyline(
   dashArray: readonly number[],
   dashOffset: number,
 ): Point2D[][] {
-  const pattern = dashArray.length % 2 === 0 ? [...dashArray] : [...dashArray, ...dashArray];
-  const totalLen = pattern.reduce((s, v) => s + Math.max(0, v), 0);
+  const cleaned = dashArray.map((v) => (Number.isFinite(v) ? Math.max(0, v) : 0));
+  const pattern = cleaned.length % 2 === 0 ? cleaned : [...cleaned, ...cleaned];
+  const totalLen = pattern.reduce((s, v) => s + v, 0);
   if (totalLen <= 1e-6 || pts.length < 2) {
     return [pts.slice()];
   }
 
   const segPts = closed ? [...pts, pts[0]] : pts;
-  let offset = ((dashOffset % totalLen) + totalLen) % totalLen;
+  const safeOffset = Number.isFinite(dashOffset) ? dashOffset : 0;
+  let offset = ((safeOffset % totalLen) + totalLen) % totalLen;
   let patIdx = 0;
   let drawing = true;
   while (offset >= pattern[patIdx]) {

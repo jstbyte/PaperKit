@@ -1,12 +1,16 @@
-import type { AssetStore } from '../../core/assets/asset-store.ts';
+import type { AssetId, AssetStore } from '../../core/assets/asset-store.ts';
 import type { NodeTypeRegistry } from '../../core/document/node-registry.ts';
-import type {
-  BlendMode,
-  GroupNode,
-  ImageNode,
-  PathNode,
-  SceneNode,
-  ShapeNode,
+import {
+  shapeNodeToPathCommands,
+  type BlendMode,
+  type CropRect,
+  type FilterEffect,
+  type GroupNode,
+  type ImageNode,
+  type MaskConfig,
+  type PathNode,
+  type SceneNode,
+  type ShapeNode,
 } from '../../core/document/types.ts';
 import { extractColorAdjustParams } from '../../core/render/lut.ts';
 import type {
@@ -15,6 +19,7 @@ import type {
   RenderFrame,
 } from '../../core/render/types.ts';
 import { colorToPremultipliedFloat4, parseColor } from '../../utils/color.ts';
+import type { HomographyMatrix, Rect2D } from '../../utils/geo.ts';
 import {
   composeNodeMatrix,
   multiplyMat2D,
@@ -50,13 +55,28 @@ const UNIFORM_SLOT_BYTES = 256;
 const UNIFORM_SLOT_FLOATS = 64;
 const INITIAL_UNIFORM_SLOTS = 256;
 
-interface DrawCommand {
-  readonly kind: 'solid' | 'image';
-  readonly blendMode: BlendMode;
-  readonly uniformOffset: number;
-  readonly buffers: GpuMeshBuffers;
-  readonly texBindGroup?: GPUBindGroup;
-}
+type DrawCommand =
+  | {
+      readonly kind: 'solid-persistent';
+      readonly blendMode: BlendMode;
+      readonly uniformOffset: number;
+      readonly buffers: GpuMeshBuffers;
+    }
+  | {
+      readonly kind: 'solid-transient';
+      readonly blendMode: BlendMode;
+      readonly uniformOffset: number;
+      readonly vertexOffsetBytes: number;
+      readonly indexOffsetBytes: number;
+      readonly indexCount: number;
+    }
+  | {
+      readonly kind: 'image';
+      readonly blendMode: BlendMode;
+      readonly uniformOffset: number;
+      readonly buffers: GpuMeshBuffers;
+      readonly texBindGroup: GPUBindGroup;
+    };
 
 function writeMat4FromMat2D(
   out: Float32Array,
@@ -65,10 +85,8 @@ function writeMat4FromMat2D(
   widthPx: number,
   heightPx: number,
 ): void {
-  // Orthographic pixel -> WebGPU NDC (x: [-1, 1], y: [1, -1])
   const sx = 2 / Math.max(1, widthPx);
   const sy = -2 / Math.max(1, heightPx);
-  // Column-major 4x4: P * M
   out[base + 0] = m[0] * sx;
   out[base + 1] = m[1] * sy;
   out[base + 2] = 0;
@@ -114,7 +132,6 @@ function writeHomography4x4(
     out[base + 15] = 1;
     return;
   }
-  // Row-major 3x3 -> column-major 4x4 acting on vec4(u, v, 1, 1)
   out[base + 0] = h[0];
   out[base + 1] = h[3];
   out[base + 2] = h[6];
@@ -136,9 +153,46 @@ function writeHomography4x4(
   out[base + 15] = 1;
 }
 
+function buildOverlayRectContours(rect: Rect2D, cornerRadius: number = 0) {
+  if (cornerRadius <= 1e-5) {
+    return [
+      [
+        { x: rect.x, y: rect.y },
+        { x: rect.x + rect.width, y: rect.y },
+        { x: rect.x + rect.width, y: rect.y + rect.height },
+        { x: rect.x, y: rect.y + rect.height },
+      ],
+    ];
+  }
+  const cmds = shapeNodeToPathCommands({
+    id: '_ov',
+    kind: 'shape',
+    name: '',
+    visible: true,
+    locked: false,
+    x: rect.x,
+    y: rect.y,
+    width: rect.width,
+    height: rect.height,
+    rotationDeg: 0,
+    flipX: false,
+    flipY: false,
+    opacity: 1,
+    blendMode: 'normal',
+    stroke: null,
+    shape: 'rect',
+    cornerRadius,
+    fill: null,
+  });
+  return flattenPathContours(cmds, 0.5).map((c) =>
+    c.points.map((p) => ({ x: p.x + rect.x, y: p.y + rect.y })),
+  );
+}
+
 /**
  * Primary WGSL WebGPU `RenderBackend` with 4x MSAA, dynamic-offset uniform pool,
- * texture/LUT/mask caching, and `WeakMap`-cached vector geometry buffers.
+ * texture/LUT/mask caching, `WeakMap`-cached persistent vector buffers, and zero-leak
+ * transient staging buffers for overlays/ephemeral strokes.
  */
 export class WebGPUBackend implements RenderBackend {
   readonly kind = 'webgpu';
@@ -162,9 +216,10 @@ export class WebGPUBackend implements RenderBackend {
   private uniformBindGroup: GPUBindGroup | null = null;
 
   private readonly lostListeners = new Set<(reason: string) => void>();
-  private readonly overlayMeshCache = new WeakMap<OverlayPrimitive, { readonly fill?: TessellatedMesh; readonly stroke?: TessellatedMesh }>();
   private readonly rectStrokeCache = new Map<string, TessellatedMesh>();
+  private readonly nodeAssetMap = new Map<string, readonly AssetId[]>();
   private readonly drawQueue: DrawCommand[] = [];
+  private intentionalDestroy = false;
   private disposed = false;
 
   constructor(options: WebGPUBackendOptions = {}) {
@@ -183,8 +238,19 @@ export class WebGPUBackend implements RenderBackend {
     assets: AssetStore,
     registry: NodeTypeRegistry,
   ): Promise<void> {
+    if (
+      !this.disposed &&
+      this.ctxState &&
+      this.canvas === canvas &&
+      this.assets === assets &&
+      this.registry === registry
+    ) {
+      return;
+    }
+
     this.dispose();
     this.disposed = false;
+    this.intentionalDestroy = false;
     this.canvas = canvas;
     this.assets = assets;
     this.registry = registry;
@@ -193,6 +259,8 @@ export class WebGPUBackend implements RenderBackend {
       sampleCount: this.options.sampleCount ?? 4,
       powerPreference: this.options.powerPreference,
       onLost: (reason) => {
+        if (this.disposed || this.intentionalDestroy) return;
+        this.cleanupGpuResources(false);
         for (const cb of this.lostListeners) {
           cb(reason);
         }
@@ -294,9 +362,48 @@ export class WebGPUBackend implements RenderBackend {
     const screenSpaceMat: Mat2D = [frame.dpr, 0, 0, frame.dpr, 0, 0];
 
     this.drawQueue.length = 0;
+    this.vectors.beginTransientFrame();
+    this.nodeAssetMap.clear();
     let slot = 0;
 
-    const pushSolidDraw = (
+    const writeSolidUniform = (
+      mat: Mat2D,
+      colorStr: string | null | undefined,
+      opacity: number,
+    ): number | null => {
+      const parsed = parseColor(colorStr);
+      if (!parsed || parsed.a === 0 || opacity <= 0) return null;
+      const currentSlot = slot++;
+      const base = this.ensureUniformSlot(currentSlot);
+      writeMat4FromMat2D(this.uniformScratch, base, mat, pixelW, pixelH);
+      const rgba = colorToPremultipliedFloat4(parsed, opacity);
+      this.uniformScratch[base + 16] = rgba[0];
+      this.uniformScratch[base + 17] = rgba[1];
+      this.uniformScratch[base + 18] = rgba[2];
+      this.uniformScratch[base + 19] = rgba[3];
+      return currentSlot * UNIFORM_SLOT_BYTES;
+    };
+
+    const pushPersistentSolid = (
+      mat: Mat2D,
+      mesh: TessellatedMesh,
+      colorStr: string | null | undefined,
+      opacity: number,
+      blendMode: BlendMode,
+    ): void => {
+      const buffers = this.vectors!.getMeshBuffers(mesh);
+      if (!buffers) return;
+      const uniformOffset = writeSolidUniform(mat, colorStr, opacity);
+      if (uniformOffset === null) return;
+      this.drawQueue.push({
+        kind: 'solid-persistent',
+        blendMode,
+        uniformOffset,
+        buffers,
+      });
+    };
+
+    const pushTransientSolid = (
       mat: Mat2D,
       mesh: TessellatedMesh,
       colorStr: string | null | undefined,
@@ -305,90 +412,224 @@ export class WebGPUBackend implements RenderBackend {
     ): void => {
       const parsed = parseColor(colorStr);
       if (!parsed || parsed.a === 0 || opacity <= 0) return;
-      const buffers = this.vectors!.getMeshBuffers(mesh);
-      if (!buffers) return;
-      const base = this.ensureUniformSlot(slot);
-      writeMat4FromMat2D(this.uniformScratch, base, mat, pixelW, pixelH);
-      const rgba = colorToPremultipliedFloat4(parsed, opacity);
-      this.uniformScratch[base + 16] = rgba[0];
-      this.uniformScratch[base + 17] = rgba[1];
-      this.uniformScratch[base + 18] = rgba[2];
-      this.uniformScratch[base + 19] = rgba[3];
+      const slice = this.vectors!.pushTransientMesh(mesh);
+      if (!slice) return;
+      const uniformOffset = writeSolidUniform(mat, colorStr, opacity)!;
       this.drawQueue.push({
-        kind: 'solid',
+        kind: 'solid-transient',
         blendMode,
+        uniformOffset,
+        vertexOffsetBytes: slice.vertexOffsetBytes,
+        indexOffsetBytes: slice.indexOffsetBytes,
+        indexCount: slice.indexCount,
+      });
+    };
+
+    const pushUnitQuadFill = (
+      mat: Mat2D,
+      colorStr: string | null | undefined,
+      opacity: number,
+    ): void => {
+      const uniformOffset = writeSolidUniform(mat, colorStr, opacity);
+      if (uniformOffset === null) return;
+      this.drawQueue.push({
+        kind: 'solid-persistent',
+        blendMode: 'normal',
+        uniformOffset,
+        buffers: {
+          vertexBuffer: this.vectors!.unitQuadVertexBuffer,
+          indexBuffer: this.vectors!.unitQuadIndexBuffer,
+          indexCount: 6,
+        },
+      });
+    };
+
+    const pushImageQuad = (opts: {
+      readonly worldMat: Mat2D;
+      readonly rect: Rect2D;
+      readonly assetId: AssetId;
+      readonly crop: CropRect;
+      readonly mask: MaskConfig | null;
+      readonly filters: readonly FilterEffect[];
+      readonly backgroundColor: string | null;
+      readonly homography: HomographyMatrix | null;
+      readonly opacity: number;
+      readonly blendMode: BlendMode;
+    }): void => {
+      const texBindGroup = this.textures!.getImageBindGroup(
+        this.pipelines!.imageTexBindGroupLayout,
+        this.pipelines!.sampler,
+        this.assets!,
+        opts.assetId,
+        opts.mask?.assetId ?? null,
+        opts.filters,
+      );
+      if (!texBindGroup) return;
+
+      const quadMat = multiplyMat2D(opts.worldMat, [
+        opts.rect.width,
+        0,
+        0,
+        opts.rect.height,
+        opts.rect.x,
+        opts.rect.y,
+      ]);
+      const base = this.ensureUniformSlot(slot);
+      writeMat4FromMat2D(this.uniformScratch, base, quadMat, pixelW, pixelH);
+      writeHomography4x4(this.uniformScratch, base + 16, opts.homography);
+      this.uniformScratch[base + 32] = opts.crop.x;
+      this.uniformScratch[base + 33] = opts.crop.y;
+      this.uniformScratch[base + 34] = opts.crop.width;
+      this.uniformScratch[base + 35] = opts.crop.height;
+
+      const bg = parseColor(opts.backgroundColor);
+      if (bg) {
+        const bgF = colorToPremultipliedFloat4(bg, 1);
+        this.uniformScratch[base + 36] = bgF[0];
+        this.uniformScratch[base + 37] = bgF[1];
+        this.uniformScratch[base + 38] = bgF[2];
+        this.uniformScratch[base + 39] = bgF[3];
+      } else {
+        this.uniformScratch[base + 36] = 0;
+        this.uniformScratch[base + 37] = 0;
+        this.uniformScratch[base + 38] = 0;
+        this.uniformScratch[base + 39] = 0;
+      }
+
+      this.uniformScratch[base + 40] = opts.opacity;
+      this.uniformScratch[base + 41] = opts.mask?.inverted ? 1 : 0;
+      this.uniformScratch[base + 42] = bg ? 1 : 0;
+      this.uniformScratch[base + 43] = opts.homography ? 1 : 0;
+
+      const { saturation } = extractColorAdjustParams(opts.filters);
+      this.uniformScratch[base + 44] = saturation;
+      this.uniformScratch[base + 45] = 0;
+      this.uniformScratch[base + 46] = 0;
+      this.uniformScratch[base + 47] = 0;
+
+      this.drawQueue.push({
+        kind: 'image',
+        blendMode: opts.blendMode,
         uniformOffset: slot * UNIFORM_SLOT_BYTES,
-        buffers,
+        buffers: {
+          vertexBuffer: this.vectors!.unitQuadVertexBuffer,
+          indexBuffer: this.vectors!.unitQuadIndexBuffer,
+          indexCount: 6,
+        },
+        texBindGroup,
       });
       slot++;
     };
 
     const enqueueOverlay = (ov: OverlayPrimitive): void => {
-      const mat = ov.space === 'canvas' ? screenMat : screenSpaceMat;
+      const baseMat = ov.space === 'canvas' ? screenMat : screenSpaceMat;
       const strokeW = ov.strokeWidth ?? 1 / (ov.space === 'canvas' ? frame.viewport.zoom : 1);
 
-      let cached = this.overlayMeshCache.get(ov);
-      if (!cached) {
-        if (ov.kind === 'rect') {
-          const { x, y, width, height } = ov.rect;
-          const ring = [
-            { x, y },
-            { x: x + width, y },
-            { x: x + width, y: y + height },
-            { x, y: y + height },
-          ];
-          cached = {
-            fill: ov.fill ? tessellateFill([ring], 'nonzero') : undefined,
-            stroke: ov.stroke
-              ? tessellateStroke([ring], true, { width: strokeW, dashArray: ov.dash })
-              : undefined,
-          };
-        } else if (ov.kind === 'line') {
-          cached = {
-            stroke: tessellateStroke(
-              [[{ x: ov.x1, y: ov.y1 }, { x: ov.x2, y: ov.y2 }]],
-              false,
-              { width: strokeW, dashArray: ov.dash },
-            ),
-          };
-        } else if (ov.kind === 'polyline') {
-          cached = {
-            stroke: tessellateStroke([ov.points], ov.closed ?? false, {
-              width: strokeW,
-              dashArray: ov.dash,
-            }),
-          };
-        } else if (ov.kind === 'circle') {
-          const steps = 24;
-          const ring = [];
-          for (let i = 0; i < steps; i++) {
-            const a = (i / steps) * Math.PI * 2;
-            ring.push({
-              x: ov.cx + Math.cos(a) * ov.radius,
-              y: ov.cy + Math.sin(a) * ov.radius,
-            });
+      if (ov.kind === 'rect') {
+        const { x, y, width, height } = ov.rect;
+        const rectMat =
+          ov.rotationDeg && ov.rotationDeg !== 0
+            ? multiplyMat2D(
+                baseMat,
+                composeNodeMatrix({
+                  x,
+                  y,
+                  width,
+                  height,
+                  rotationDeg: ov.rotationDeg,
+                  flipX: false,
+                  flipY: false,
+                }),
+              )
+            : multiplyMat2D(baseMat, [1, 0, 0, 1, x, y]);
+        const localRect: Rect2D = { x: 0, y: 0, width, height };
+        const cr = ov.cornerRadius ?? 0;
+
+        if (ov.fill) {
+          if (cr <= 1e-5) {
+            pushUnitQuadFill(
+              multiplyMat2D(rectMat, [width, 0, 0, height, 0, 0]),
+              ov.fill,
+              1,
+            );
+          } else {
+            const fillMesh = tessellateFill(buildOverlayRectContours(localRect, cr), 'nonzero');
+            pushTransientSolid(rectMat, fillMesh, ov.fill, 1, 'normal');
           }
-          cached = {
-            fill: ov.fill ? tessellateFill([ring], 'nonzero') : undefined,
-            stroke: ov.stroke ? tessellateStroke([ring], true, { width: strokeW }) : undefined,
-          };
-        } else {
-          const contours = flattenPathContours(ov.commands, 0.5).map((c) => c.points);
-          cached = {
-            fill: ov.fill ? tessellateFill(contours, 'nonzero') : undefined,
-            stroke: ov.stroke
-              ? tessellateStroke(contours, ov.closed ?? false, { width: strokeW })
-              : undefined,
-          };
         }
-        this.overlayMeshCache.set(ov, cached);
+        if (ov.stroke) {
+          const strokeMesh =
+            !ov.dash && cr <= 1e-5
+              ? this.getCachedRectStrokeMesh(width, height, strokeW)
+              : tessellateStroke(buildOverlayRectContours(localRect, cr), true, {
+                  width: strokeW,
+                  dashArray: ov.dash,
+                });
+          if (!ov.dash && cr <= 1e-5) {
+            pushPersistentSolid(rectMat, strokeMesh, ov.stroke, 1, 'normal');
+          } else {
+            pushTransientSolid(rectMat, strokeMesh, ov.stroke, 1, 'normal');
+          }
+        }
+        return;
       }
 
-      if (cached.fill && 'fill' in ov && ov.fill) {
-        pushSolidDraw(mat, cached.fill, ov.fill, 1, 'normal');
+      if (ov.kind === 'line') {
+        const strokeMesh = tessellateStroke(
+          [[{ x: ov.x1, y: ov.y1 }, { x: ov.x2, y: ov.y2 }]],
+          false,
+          { width: strokeW, dashArray: ov.dash },
+        );
+        pushTransientSolid(baseMat, strokeMesh, ov.stroke, 1, 'normal');
+        return;
       }
-      if (cached.stroke && ov.stroke) {
-        pushSolidDraw(mat, cached.stroke, ov.stroke, 1, 'normal');
+
+      if (ov.kind === 'polyline') {
+        const strokeMesh = tessellateStroke([ov.points], ov.closed ?? false, {
+          width: strokeW,
+          dashArray: ov.dash,
+        });
+        pushTransientSolid(baseMat, strokeMesh, ov.stroke, 1, 'normal');
+        return;
+      }
+
+      if (ov.kind === 'circle') {
+        const steps = 24;
+        const ring = [];
+        for (let i = 0; i < steps; i++) {
+          const a = (i / steps) * Math.PI * 2;
+          ring.push({
+            x: ov.cx + Math.cos(a) * ov.radius,
+            y: ov.cy + Math.sin(a) * ov.radius,
+          });
+        }
+        if (ov.fill) {
+          pushTransientSolid(baseMat, tessellateFill([ring], 'nonzero'), ov.fill, 1, 'normal');
+        }
+        if (ov.stroke) {
+          pushTransientSolid(
+            baseMat,
+            tessellateStroke([ring], true, { width: strokeW }),
+            ov.stroke,
+            1,
+            'normal',
+          );
+        }
+        return;
+      }
+
+      const contours = flattenPathContours(ov.commands, 0.5).map((c) => c.points);
+      if (ov.fill) {
+        pushTransientSolid(baseMat, tessellateFill(contours, 'nonzero'), ov.fill, 1, 'normal');
+      }
+      if (ov.stroke) {
+        pushTransientSolid(
+          baseMat,
+          tessellateStroke(contours, ov.closed ?? false, { width: strokeW }),
+          ov.stroke,
+          1,
+          'normal',
+        );
       }
     };
 
@@ -400,6 +641,9 @@ export class WebGPUBackend implements RenderBackend {
       if (!node.visible) return;
       const opacity = Math.max(0, Math.min(1, node.opacity * parentOpacity));
       if (opacity <= 0) return;
+
+      const ids = this.registry!.collectAssetIds(node);
+      if (ids.length > 0) this.nodeAssetMap.set(node.id, ids);
 
       const worldMat = multiplyMat2D(parentMat, composeNodeMatrix(node));
 
@@ -413,77 +657,26 @@ export class WebGPUBackend implements RenderBackend {
 
       if (node.kind === 'image') {
         const img = node as ImageNode;
-        const texBindGroup = this.textures!.getImageBindGroup(
-          this.pipelines!.imageTexBindGroupLayout,
-          this.pipelines!.sampler,
-          this.assets!,
-          img.assetId,
-          img.mask?.assetId ?? null,
-          img.filters,
-        );
-        if (texBindGroup) {
-          const quadMat = multiplyMat2D(worldMat, [img.width, 0, 0, img.height, 0, 0]);
-          const base = this.ensureUniformSlot(slot);
-          writeMat4FromMat2D(this.uniformScratch, base, quadMat, pixelW, pixelH);
-          writeHomography4x4(this.uniformScratch, base + 16, img.homography);
-          this.uniformScratch[base + 32] = img.crop.x;
-          this.uniformScratch[base + 33] = img.crop.y;
-          this.uniformScratch[base + 34] = img.crop.width;
-          this.uniformScratch[base + 35] = img.crop.height;
-
-          const bg = parseColor(img.backgroundColor);
-          if (bg) {
-            const bgF = colorToPremultipliedFloat4(bg, 1);
-            this.uniformScratch[base + 36] = bgF[0];
-            this.uniformScratch[base + 37] = bgF[1];
-            this.uniformScratch[base + 38] = bgF[2];
-            this.uniformScratch[base + 39] = bgF[3];
-          } else {
-            this.uniformScratch[base + 36] = 0;
-            this.uniformScratch[base + 37] = 0;
-            this.uniformScratch[base + 38] = 0;
-            this.uniformScratch[base + 39] = 0;
-          }
-
-          this.uniformScratch[base + 40] = opacity;
-          this.uniformScratch[base + 41] = img.mask?.inverted ? 1 : 0;
-          this.uniformScratch[base + 42] = bg ? 1 : 0;
-          this.uniformScratch[base + 43] = img.homography ? 1 : 0;
-
-          const { saturation } = extractColorAdjustParams(img.filters);
-          this.uniformScratch[base + 44] = saturation;
-          this.uniformScratch[base + 45] = 0;
-          this.uniformScratch[base + 46] = 0;
-          this.uniformScratch[base + 47] = 0;
-
-          this.drawQueue.push({
-            kind: 'image',
-            blendMode: img.blendMode,
-            uniformOffset: slot * UNIFORM_SLOT_BYTES,
-            buffers: {
-              vertexBuffer: this.vectors!.unitQuadVertexBuffer,
-              indexBuffer: this.vectors!.unitQuadIndexBuffer,
-              indexCount: 6,
-            },
-            texBindGroup,
-          });
-          slot++;
-        }
+        pushImageQuad({
+          worldMat,
+          rect: { x: 0, y: 0, width: img.width, height: img.height },
+          assetId: img.assetId,
+          crop: img.crop,
+          mask: img.mask,
+          filters: img.filters,
+          backgroundColor: img.backgroundColor,
+          homography: img.homography ?? null,
+          opacity,
+          blendMode: img.blendMode,
+        });
 
         if (img.stroke && img.stroke.width > 0) {
-          const border = tessellateStroke(
-            [
-              [
-                { x: 0, y: 0 },
-                { x: img.width, y: 0 },
-                { x: img.width, y: img.height },
-                { x: 0, y: img.height },
-              ],
-            ],
-            true,
-            img.stroke,
+          const border = this.getCachedRectStrokeMesh(
+            img.width,
+            img.height,
+            img.stroke.width,
           );
-          pushSolidDraw(
+          pushPersistentSolid(
             worldMat,
             border,
             img.stroke.color,
@@ -498,7 +691,7 @@ export class WebGPUBackend implements RenderBackend {
         const vectorNode = node as PathNode | ShapeNode;
         const mesh = getCachedNodeMesh(vectorNode);
         if (vectorNode.fill && mesh.fill.indices.length > 0) {
-          pushSolidDraw(
+          pushPersistentSolid(
             worldMat,
             mesh.fill,
             vectorNode.fill.color,
@@ -507,7 +700,7 @@ export class WebGPUBackend implements RenderBackend {
           );
         }
         if (vectorNode.stroke && mesh.stroke.indices.length > 0) {
-          pushSolidDraw(
+          pushPersistentSolid(
             worldMat,
             mesh.stroke,
             vectorNode.stroke.color,
@@ -518,12 +711,26 @@ export class WebGPUBackend implements RenderBackend {
         return;
       }
 
-      const primitives = this.registry!.get(node.kind)?.render?.(node);
+      const handler = this.registry!.get(node.kind);
+      const primitives = handler?.render?.(node);
       if (primitives) {
         for (const prim of primitives) {
-          if (prim.kind === 'mesh') {
+          if (prim.kind === 'quad') {
+            pushImageQuad({
+              worldMat,
+              rect: prim.rect,
+              assetId: prim.assetId,
+              crop: prim.crop ?? { x: 0, y: 0, width: 1, height: 1 },
+              mask: prim.mask ?? null,
+              filters: prim.filters ?? [],
+              backgroundColor: prim.backgroundColor ?? null,
+              homography: prim.homography ?? null,
+              opacity,
+              blendMode: node.blendMode,
+            });
+          } else if (prim.kind === 'mesh') {
             if (prim.fill) {
-              pushSolidDraw(
+              pushPersistentSolid(
                 worldMat,
                 prim.mesh,
                 prim.fill.color,
@@ -531,23 +738,34 @@ export class WebGPUBackend implements RenderBackend {
                 prim.blendMode ?? node.blendMode,
               );
             }
+            if (prim.stroke && prim.stroke.width > 0) {
+              const localCmds = handler?.computeLocalPath?.(node);
+              if (localCmds && localCmds.length > 0) {
+                const contours = flattenPathContours(localCmds, 0.5).map((c) => c.points);
+                pushTransientSolid(
+                  worldMat,
+                  tessellateStroke(contours, true, prim.stroke),
+                  prim.stroke.color,
+                  opacity * (prim.opacity ?? 1) * (prim.stroke.opacity ?? 1),
+                  prim.blendMode ?? node.blendMode,
+                );
+              }
+            }
           } else if (prim.kind === 'path') {
             const contours = flattenPathContours(prim.commands, 0.5).map((c) => c.points);
             if (prim.fill) {
-              const fillMesh = tessellateFill(contours, prim.fillRule);
-              pushSolidDraw(
+              pushTransientSolid(
                 worldMat,
-                fillMesh,
+                tessellateFill(contours, prim.fillRule),
                 prim.fill.color,
                 opacity * (prim.fill.opacity ?? 1),
                 node.blendMode,
               );
             }
             if (prim.stroke && prim.stroke.width > 0) {
-              const strokeMesh = tessellateStroke(contours, prim.closed, prim.stroke);
-              pushSolidDraw(
+              pushTransientSolid(
                 worldMat,
-                strokeMesh,
+                tessellateStroke(contours, prim.closed, prim.stroke),
                 prim.stroke.color,
                 opacity * (prim.stroke.opacity ?? 1),
                 node.blendMode,
@@ -570,32 +788,14 @@ export class WebGPUBackend implements RenderBackend {
     if (frame.marqueeRect) {
       const mr = frame.marqueeRect;
       const strokeW = 1.5 / frame.viewport.zoom;
-      const fillMat = multiplyMat2D(screenMat, [mr.width, 0, 0, mr.height, mr.x, mr.y]);
-      const fillParsed = parseColor('rgba(37, 99, 235, 0.12)');
-      if (fillParsed) {
-        const base = this.ensureUniformSlot(slot);
-        writeMat4FromMat2D(this.uniformScratch, base, fillMat, pixelW, pixelH);
-        const rgba = colorToPremultipliedFloat4(fillParsed, 1);
-        this.uniformScratch[base + 16] = rgba[0];
-        this.uniformScratch[base + 17] = rgba[1];
-        this.uniformScratch[base + 18] = rgba[2];
-        this.uniformScratch[base + 19] = rgba[3];
-        this.drawQueue.push({
-          kind: 'solid',
-          blendMode: 'normal',
-          uniformOffset: slot * UNIFORM_SLOT_BYTES,
-          buffers: {
-            vertexBuffer: this.vectors.unitQuadVertexBuffer,
-            indexBuffer: this.vectors.unitQuadIndexBuffer,
-            indexCount: 6,
-          },
-        });
-        slot++;
-      }
-      const boxMesh = this.getCachedRectStrokeMesh(mr.width, mr.height, strokeW);
-      pushSolidDraw(
+      pushUnitQuadFill(
+        multiplyMat2D(screenMat, [mr.width, 0, 0, mr.height, mr.x, mr.y]),
+        'rgba(37, 99, 235, 0.12)',
+        1,
+      );
+      pushPersistentSolid(
         multiplyMat2D(screenMat, [1, 0, 0, 1, mr.x, mr.y]),
-        boxMesh,
+        this.getCachedRectStrokeMesh(mr.width, mr.height, strokeW),
         '#2563eb',
         1,
         'normal',
@@ -617,8 +817,13 @@ export class WebGPUBackend implements RenderBackend {
           flipY: false,
         }),
       );
-      const boxMesh = this.getCachedRectStrokeMesh(width, height, strokeW);
-      pushSolidDraw(boxMat, boxMesh, '#2563eb', 1, 'normal');
+      pushPersistentSolid(
+        boxMat,
+        this.getCachedRectStrokeMesh(width, height, strokeW),
+        '#2563eb',
+        1,
+        'normal',
+      );
     }
 
     if (slot > 0 && this.uniformBuffer) {
@@ -631,6 +836,7 @@ export class WebGPUBackend implements RenderBackend {
       );
     }
 
+    const transient = this.vectors.flushTransientBuffers();
     const swapView = this.ctxState.context.getCurrentTexture().createView();
     const msaaView = this.ensureMsaaTexture(pixelW, pixelH);
 
@@ -653,17 +859,27 @@ export class WebGPUBackend implements RenderBackend {
     const pass = encoder.beginRenderPass({ colorAttachments: [colorAttachment] });
 
     for (const cmd of this.drawQueue) {
-      if (cmd.kind === 'solid') {
+      if (cmd.kind === 'solid-persistent') {
         pass.setPipeline(this.pipelines.solidPipelines[cmd.blendMode]);
         pass.setBindGroup(0, this.uniformBindGroup!, [cmd.uniformOffset]);
+        pass.setVertexBuffer(0, cmd.buffers.vertexBuffer);
+        pass.setIndexBuffer(cmd.buffers.indexBuffer, 'uint32');
+        pass.drawIndexed(cmd.buffers.indexCount);
+      } else if (cmd.kind === 'solid-transient') {
+        if (!transient.vertexBuffer || !transient.indexBuffer) continue;
+        pass.setPipeline(this.pipelines.solidPipelines[cmd.blendMode]);
+        pass.setBindGroup(0, this.uniformBindGroup!, [cmd.uniformOffset]);
+        pass.setVertexBuffer(0, transient.vertexBuffer, cmd.vertexOffsetBytes);
+        pass.setIndexBuffer(transient.indexBuffer, 'uint32', cmd.indexOffsetBytes);
+        pass.drawIndexed(cmd.indexCount);
       } else {
         pass.setPipeline(this.pipelines.imagePipelines[cmd.blendMode]);
         pass.setBindGroup(0, this.uniformBindGroup!, [cmd.uniformOffset]);
-        pass.setBindGroup(1, cmd.texBindGroup!);
+        pass.setBindGroup(1, cmd.texBindGroup);
+        pass.setVertexBuffer(0, cmd.buffers.vertexBuffer);
+        pass.setIndexBuffer(cmd.buffers.indexBuffer, 'uint32');
+        pass.drawIndexed(cmd.buffers.indexCount);
       }
-      pass.setVertexBuffer(0, cmd.buffers.vertexBuffer);
-      pass.setIndexBuffer(cmd.buffers.indexBuffer, 'uint32');
-      pass.drawIndexed(cmd.buffers.indexCount);
     }
 
     pass.end();
@@ -690,21 +906,27 @@ export class WebGPUBackend implements RenderBackend {
       true,
       { width: strokeW },
     );
-    if (this.rectStrokeCache.size > 256) {
-      this.rectStrokeCache.clear();
+    if (this.rectStrokeCache.size >= 256) {
+      const oldest = this.rectStrokeCache.keys().next().value;
+      if (oldest !== undefined) this.rectStrokeCache.delete(oldest);
     }
     this.rectStrokeCache.set(key, mesh);
     return mesh;
   }
 
   invalidateNode(nodeId: string): void {
+    const assetIds = this.nodeAssetMap.get(nodeId);
+    if (assetIds) {
+      for (const aid of assetIds) {
+        this.textures?.invalidateAsset(aid);
+      }
+    }
     this.textures?.invalidateAsset(nodeId);
   }
 
-  dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
+  private cleanupGpuResources(destroyDevice: boolean): void {
     this.drawQueue.length = 0;
+    this.nodeAssetMap.clear();
     this.msaaTexture?.destroy();
     this.msaaTexture = null;
     this.uniformBuffer?.destroy();
@@ -714,10 +936,19 @@ export class WebGPUBackend implements RenderBackend {
     this.textures = null;
     this.vectors?.dispose();
     this.vectors = null;
-    this.ctxState?.device.destroy();
+    if (destroyDevice) {
+      this.ctxState?.device.destroy();
+    }
     this.ctxState = null;
     this.pipelines = null;
     this.canvas = null;
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.intentionalDestroy = true;
+    this.cleanupGpuResources(true);
   }
 }
 

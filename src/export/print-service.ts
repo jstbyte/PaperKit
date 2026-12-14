@@ -1,5 +1,5 @@
 import type { AssetStore } from '../core/assets/asset-store.ts';
-import type { DocumentState } from '../core/document/types.ts';
+import { computeNodesBounds, type DocumentState } from '../core/document/types.ts';
 import { fromPx } from '../utils/units.ts';
 import { exportDocumentRaster } from './raster-exporter.ts';
 
@@ -31,13 +31,16 @@ export async function printDocument(
             {
               id: 'default',
               name: 'Print',
-              x: 0,
-              y: 0,
-              width: 2480,
-              height: 3508,
+              ...(computeNodesBounds(
+                doc.nodes.filter((n) => n.visible && (n.width > 0 || n.height > 0)),
+              ) ?? { x: 0, y: 0, width: 2480, height: 3508 }),
               margin: 0,
             },
           ];
+
+  if (pages.length === 0) {
+    return;
+  }
 
   const blobUrls: string[] = [];
   const styleEl = document.createElement('style');

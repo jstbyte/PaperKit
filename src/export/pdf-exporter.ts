@@ -142,6 +142,71 @@ function encodeRgbaPng(width: number, height: number, rgba: Uint8Array): Uint8Ar
   return png;
 }
 
+function applyCropRgba(
+  src: Uint8Array | Uint8ClampedArray,
+  srcW: number,
+  srcH: number,
+  crop: ImageNode['crop'],
+): { readonly width: number; readonly height: number; readonly data: Uint8Array } {
+  const sx = Math.min(srcW - 1, Math.max(0, Math.round(crop.x * srcW)));
+  const sy = Math.min(srcH - 1, Math.max(0, Math.round(crop.y * srcH)));
+  const sw = Math.min(srcW - sx, Math.max(1, Math.round(crop.width * srcW)));
+  const sh = Math.min(srcH - sy, Math.max(1, Math.round(crop.height * srcH)));
+  if (sx === 0 && sy === 0 && sw === srcW && sh === srcH) {
+    return {
+      width: srcW,
+      height: srcH,
+      data: new Uint8Array(src.subarray(0, srcW * srcH * 4)),
+    };
+  }
+  const out = new Uint8Array(sw * sh * 4);
+  for (let y = 0; y < sh; y++) {
+    const srcOff = ((sy + y) * srcW + sx) * 4;
+    out.set(src.subarray(srcOff, srcOff + sw * 4), y * sw * 4);
+  }
+  return { width: sw, height: sh, data: out };
+}
+
+function applyMaskAndBackgroundRgba(
+  rgba: Uint8Array,
+  w: number,
+  h: number,
+  node: ImageNode,
+  assets: AssetStore,
+): void {
+  if (node.mask) {
+    const mask = assets.getMask(node.mask.assetId);
+    if (mask && mask.width > 0 && mask.height > 0 && mask.data.length > 0) {
+      for (let y = 0; y < h; y++) {
+        const my = Math.min(mask.height - 1, Math.floor((y / h) * mask.height));
+        for (let x = 0; x < w; x++) {
+          const mx = Math.min(mask.width - 1, Math.floor((x / w) * mask.width));
+          const rawM = mask.data[my * mask.width + mx] / 255;
+          const alpha = node.mask.inverted ? 1 - rawM : rawM;
+          const idx = (y * w + x) * 4 + 3;
+          rgba[idx] = Math.round(rgba[idx] * alpha);
+        }
+      }
+    }
+  }
+  if (node.backgroundColor) {
+    const bg = parseColor(node.backgroundColor);
+    if (bg && bg.a > 0) {
+      const bgA = bg.a / 255;
+      for (let i = 0; i < rgba.length; i += 4) {
+        const fgA = rgba[i + 3] / 255;
+        const outA = fgA + bgA * (1 - fgA);
+        if (outA > 1e-6) {
+          rgba[i] = Math.round((rgba[i] * fgA + bg.r * bgA * (1 - fgA)) / outA);
+          rgba[i + 1] = Math.round((rgba[i + 1] * fgA + bg.g * bgA * (1 - fgA)) / outA);
+          rgba[i + 2] = Math.round((rgba[i + 2] * fgA + bg.b * bgA * (1 - fgA)) / outA);
+          rgba[i + 3] = Math.round(outA * 255);
+        }
+      }
+    }
+  }
+}
+
 async function rasterizeImageNodeToPng(
   node: ImageNode,
   assets: AssetStore,
@@ -151,28 +216,14 @@ async function rasterizeImageNodeToPng(
 
   const bmpData = (asset.bitmap as unknown as { data?: Uint8Array | Uint8ClampedArray }).data;
   if (bmpData && bmpData.length >= asset.width * asset.height * 4) {
-    const copy = new Uint8Array(bmpData.subarray(0, asset.width * asset.height * 4));
+    const cropped = applyCropRgba(bmpData, asset.width, asset.height, node.crop);
     if (node.filters.length > 0) {
       const lut = buildFilterLut(node.filters);
       const { saturation } = extractColorAdjustParams(node.filters);
-      applyLutToRgba(copy, lut, saturation);
+      applyLutToRgba(cropped.data, lut, saturation);
     }
-    if (node.mask) {
-      const mask = assets.getMask(node.mask.assetId);
-      if (mask && mask.width > 0 && mask.height > 0) {
-        for (let y = 0; y < asset.height; y++) {
-          const my = Math.min(mask.height - 1, Math.floor((y / asset.height) * mask.height));
-          for (let x = 0; x < asset.width; x++) {
-            const mx = Math.min(mask.width - 1, Math.floor((x / asset.width) * mask.width));
-            const rawM = mask.data[my * mask.width + mx] / 255;
-            const alpha = node.mask.inverted ? 1 - rawM : rawM;
-            const idx = (y * asset.width + x) * 4 + 3;
-            copy[idx] = Math.round(copy[idx] * alpha);
-          }
-        }
-      }
-    }
-    return encodeRgbaPng(asset.width, asset.height, copy);
+    applyMaskAndBackgroundRgba(cropped.data, cropped.width, cropped.height, node, assets);
+    return encodeRgbaPng(cropped.width, cropped.height, cropped.data);
   }
 
   if (typeof OffscreenCanvas !== 'undefined') {
@@ -183,10 +234,6 @@ async function rasterizeImageNodeToPng(
     const canvas = new OffscreenCanvas(sw, sh);
     const ctx = canvas.getContext('2d');
     if (ctx) {
-      if (node.backgroundColor) {
-        ctx.fillStyle = node.backgroundColor;
-        ctx.fillRect(0, 0, sw, sh);
-      }
       ctx.drawImage(
         asset.bitmap as unknown as CanvasImageSource,
         sx,
@@ -198,11 +245,15 @@ async function rasterizeImageNodeToPng(
         sw,
         sh,
       );
-      if (node.filters.length > 0) {
+      if (node.filters.length > 0 || node.mask || node.backgroundColor) {
         const imgData = ctx.getImageData(0, 0, sw, sh);
-        const lut = buildFilterLut(node.filters);
-        const { saturation } = extractColorAdjustParams(node.filters);
-        applyLutToRgba(imgData.data, lut, saturation);
+        if (node.filters.length > 0) {
+          const lut = buildFilterLut(node.filters);
+          const { saturation } = extractColorAdjustParams(node.filters);
+          applyLutToRgba(imgData.data, lut, saturation);
+        }
+        const buf = new Uint8Array(imgData.data.buffer, imgData.data.byteOffset, imgData.data.byteLength);
+        applyMaskAndBackgroundRgba(buf, sw, sh, node, assets);
         ctx.putImageData(imgData, 0, 0);
       }
       const blob = await canvas.convertToBlob({ type: 'image/png' });
@@ -297,10 +348,12 @@ export async function exportDocumentPdf(
   let gsCounter = 1;
   const getAlphaStateName = (
     page: ReturnType<typeof pdfDoc.addPage>,
-    alpha: number,
+    fillAlpha: number,
+    strokeAlpha: number = fillAlpha,
   ): ReturnType<typeof PDFName.of> => {
-    const clamped = Math.min(1, Math.max(0, Number(alpha.toFixed(3))));
-    const key = String(clamped);
+    const ca = Math.min(1, Math.max(0, Number(fillAlpha.toFixed(3))));
+    const CA = Math.min(1, Math.max(0, Number(strokeAlpha.toFixed(3))));
+    const key = `${ca}:${CA}`;
     let name = extGStateCache.get(key);
     if (!name) {
       name = PDFName.of(`GS${gsCounter++}`);
@@ -309,8 +362,8 @@ export async function exportDocumentPdf(
     const ref = pdfDoc.context.register(
       pdfDoc.context.obj({
         Type: 'ExtGState',
-        ca: clamped,
-        CA: clamped,
+        ca,
+        CA,
       }),
     );
     page.node.setExtGState(name, ref);
@@ -396,13 +449,14 @@ export async function exportDocumentPdf(
     if (!doFill && !doStroke) return;
 
     const preOps: ReturnType<typeof pushGraphicsState>[] = [pushGraphicsState()];
-    const effectiveAlpha =
-      opacity *
-      (doFill
-        ? (fillRgba!.a / 255) * (fillPaint!.opacity ?? 1)
-        : (strokeRgba!.a / 255) * (strokeStyle!.opacity ?? 1));
-    if (effectiveAlpha < 0.999) {
-      preOps.push(setGraphicsState(getAlphaStateName(page, effectiveAlpha)));
+    const fillAlpha = doFill
+      ? opacity * (fillRgba!.a / 255) * (fillPaint!.opacity ?? 1)
+      : 1;
+    const strokeAlpha = doStroke
+      ? opacity * (strokeRgba!.a / 255) * (strokeStyle!.opacity ?? 1)
+      : 1;
+    if (fillAlpha < 0.999 || strokeAlpha < 0.999) {
+      preOps.push(setGraphicsState(getAlphaStateName(page, fillAlpha, strokeAlpha)));
     }
 
     if (doFill && fillRgba) {
@@ -510,7 +564,7 @@ export async function exportDocumentPdf(
 
     if (node.kind === 'shape') {
       const s = node as ShapeNode;
-      if (s.width > 0 && s.height > 0) {
+      if (s.shape === 'line' ? (s.width > 0 || s.height > 0) : (s.width > 0 && s.height > 0)) {
         const cmds = shapeNodeToPathCommands(s);
         emitPathCommands(
           page,
@@ -529,7 +583,17 @@ export async function exportDocumentPdf(
     if (node.kind === 'image') {
       const imgNode = node as ImageNode;
       if (imgNode.width > 0 && imgNode.height > 0) {
-        const cacheKey = `${imgNode.assetId}:${imgNode.mask?.assetId ?? ''}:${imgNode.filters.length}`;
+        const imgAsset = assets.getImage(imgNode.assetId);
+        const maskAsset = imgNode.mask ? assets.getMask(imgNode.mask.assetId) : undefined;
+        const cacheKey = JSON.stringify([
+          imgNode.assetId,
+          imgAsset?.revision ?? 0,
+          imgNode.crop,
+          imgNode.mask ?? null,
+          maskAsset?.revision ?? 0,
+          imgNode.backgroundColor ?? null,
+          imgNode.filters,
+        ]);
         let embedded = embeddedImageCache.get(cacheKey);
         if (!embedded) {
           const png = await rasterizeImageNodeToPng(imgNode, assets);
@@ -627,8 +691,19 @@ export async function exportDocumentPdf(
     };
     for (const node of doc.nodes) {
       if (!node.visible) continue;
-      if (doc.surfaceMode === 'paged' && !rectsIntersect(getCachedNodeAabb(node), pageRect)) {
-        continue;
+      if (doc.surfaceMode === 'paged') {
+        const aabb = getCachedNodeAabb(node);
+        const pad = (node.stroke?.width ?? 0) / 2;
+        const padded =
+          pad > 0
+            ? {
+                x: aabb.x - pad,
+                y: aabb.y - pad,
+                width: aabb.width + pad * 2,
+                height: aabb.height + pad * 2,
+              }
+            : aabb;
+        if (!rectsIntersect(padded, pageRect)) continue;
       }
       await emitNode(page, node, 1);
     }

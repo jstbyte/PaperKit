@@ -1,11 +1,30 @@
 import type {
   BlendMode,
+  GroupNode,
   PageSurface,
   Paint,
   PathNode,
+  SceneNode,
   ShapeNode,
   StrokeStyle,
 } from '../core/document/types.ts';
+
+function scaleGroupChildren(
+  group: GroupNode,
+  sx: number,
+  sy: number,
+): GroupNode['children'] {
+  return group.children.map((child) => ({
+    ...child,
+    x: child.x * sx,
+    y: child.y * sy,
+    width: Math.max(1, child.width * sx),
+    height: Math.max(1, child.height * sy),
+    ...(child.kind === 'group' && 'children' in child
+      ? { children: scaleGroupChildren(child as GroupNode, sx, sy) }
+      : {}),
+  }));
+}
 import type { PluginDefinition } from '../core/plugins/types.ts';
 
 declare module '../core/plugins/types.ts' {
@@ -29,11 +48,21 @@ export function transformPlugin(): PluginDefinition {
     id: 'paperkit.transform',
     setup(ctx) {
       ctx.commands.register('node.resize', (id, width, height) => {
-        ctx.doc.updateNode(id, (n) => ({
-          ...n,
-          width: Math.max(1, width),
-          height: Math.max(1, height),
-        }));
+        ctx.doc.updateNode(id, (n) => {
+          const nextW = Math.max(1, width);
+          const nextH = Math.max(1, height);
+          const resized: SceneNode = { ...n, width: nextW, height: nextH };
+          if (n.kind === 'group' && 'children' in n) {
+            const grp = n as GroupNode;
+            const sx = nextW / Math.max(1, grp.width);
+            const sy = nextH / Math.max(1, grp.height);
+            return {
+              ...resized,
+              children: scaleGroupChildren(grp, sx, sy),
+            } as GroupNode;
+          }
+          return resized;
+        });
       });
 
       ctx.commands.register('node.setStroke', (id, stroke) => {

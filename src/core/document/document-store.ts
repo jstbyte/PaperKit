@@ -244,7 +244,7 @@ export class DocumentStore {
     this.state$.set({ ...prev, activePageId: pageId });
   }
 
-  /** Append nodes to the document and optionally select them. */
+  /** Append nodes to the document (skipping duplicate IDs) and optionally select them. */
   addNodes(
     nodes: readonly SceneNode[],
     select: boolean = true,
@@ -252,11 +252,20 @@ export class DocumentStore {
   ): void {
     if (this.disposed || nodes.length === 0) return;
     const prev = this.state$.get();
-    const selectedIds = select ? nodes.map((n) => n.id) : prev.selectedIds;
+    const seen = new Set(prev.nodes.map((n) => n.id));
+    const unique: SceneNode[] = [];
+    for (const node of nodes) {
+      if (!seen.has(node.id)) {
+        seen.add(node.id);
+        unique.push(node);
+      }
+    }
+    if (unique.length === 0) return;
+    const selectedIds = select ? unique.map((n) => n.id) : prev.selectedIds;
     this.applyState(
       {
         ...prev,
-        nodes: [...prev.nodes, ...nodes],
+        nodes: [...prev.nodes, ...unique],
         selectedIds,
       },
       recordHistory,

@@ -1,3 +1,4 @@
+import type { HomographyMatrix } from '../../utils/geo.ts';
 import { clampDpi, DEFAULT_DPI } from '../../utils/units.ts';
 import { NodeTypeRegistry } from './node-registry.ts';
 import {
@@ -6,6 +7,7 @@ import {
   type DocumentState,
   type GroupNode,
   type PageSurface,
+  type Paint,
   type SceneNode,
 } from './types.ts';
 
@@ -64,6 +66,35 @@ function hasValidBaseFields(raw: Record<string, unknown>): boolean {
   );
 }
 
+function sanitizeBaseFields(raw: Record<string, unknown>) {
+  const blend =
+    raw.blendMode === 'multiply' ||
+    raw.blendMode === 'screen' ||
+    raw.blendMode === 'overlay'
+      ? raw.blendMode
+      : 'normal';
+  return {
+    id: raw.id as string,
+    kind: raw.kind as string,
+    name: typeof raw.name === 'string' ? raw.name : String(raw.kind),
+    visible: typeof raw.visible === 'boolean' ? raw.visible : true,
+    locked: typeof raw.locked === 'boolean' ? raw.locked : false,
+    x: asFinite(raw.x, 0),
+    y: asFinite(raw.y, 0),
+    width: Math.max(0, asFinite(raw.width, 0)),
+    height: Math.max(0, asFinite(raw.height, 0)),
+    rotationDeg: asFinite(raw.rotationDeg, 0),
+    flipX: typeof raw.flipX === 'boolean' ? raw.flipX : false,
+    flipY: typeof raw.flipY === 'boolean' ? raw.flipY : false,
+    opacity: Math.min(1, Math.max(0, asFinite(raw.opacity, 1))),
+    blendMode: blend,
+    stroke: isRecord(raw.stroke) && typeof raw.stroke.color === 'string' && typeof raw.stroke.width === 'number'
+      ? (raw.stroke as unknown as SceneNode['stroke'])
+      : null,
+    meta: isRecord(raw.meta) ? raw.meta : undefined,
+  } as const;
+}
+
 function hydrateNodeRecursive(
   raw: unknown,
   options: CodecOptions,
@@ -76,7 +107,8 @@ function hydrateNodeRecursive(
   }
   if (!hasValidBaseFields(raw)) return null;
 
-  const kind = raw.kind as string;
+  const base = sanitizeBaseFields(raw);
+  const kind = base.kind;
   if (kind === 'group') {
     const rawChildren = Array.isArray(raw.children) ? raw.children : [];
     const children: SceneNode[] = [];
@@ -85,19 +117,93 @@ function hydrateNodeRecursive(
       if (hydrated) children.push(hydrated);
     }
     const groupNode: GroupNode = {
-      ...(raw as unknown as GroupNode),
+      ...base,
+      kind: 'group',
       children,
     };
     return groupNode;
   }
 
-  if (kind === 'image' || kind === 'path' || kind === 'shape') {
-    return raw as unknown as SceneNode;
+  if (kind === 'image') {
+    if (typeof raw.assetId !== 'string' || !raw.assetId) return null;
+    const cropRaw = isRecord(raw.crop) ? raw.crop : {};
+    const crop = {
+      x: Math.min(1, Math.max(0, asFinite(cropRaw.x, 0))),
+      y: Math.min(1, Math.max(0, asFinite(cropRaw.y, 0))),
+      width: Math.min(1, Math.max(0.001, asFinite(cropRaw.width, 1))),
+      height: Math.min(1, Math.max(0.001, asFinite(cropRaw.height, 1))),
+    };
+    return {
+      ...base,
+      kind: 'image',
+      assetId: raw.assetId,
+      crop,
+      homography: Array.isArray(raw.homography) && raw.homography.length === 9
+        ? (raw.homography as unknown as HomographyMatrix)
+        : null,
+      backgroundColor:
+        typeof raw.backgroundColor === 'string' || raw.backgroundColor === null
+          ? raw.backgroundColor
+          : null,
+      mask:
+        isRecord(raw.mask) && typeof raw.mask.assetId === 'string'
+          ? {
+              assetId: raw.mask.assetId,
+              feather: Math.max(0, asFinite(raw.mask.feather, 0)),
+              inverted: Boolean(raw.mask.inverted),
+            }
+          : null,
+      filters: Array.isArray(raw.filters) ? raw.filters : [],
+    };
+  }
+
+  if (kind === 'path') {
+    if (!Array.isArray(raw.commands) || !isRecord(raw.viewBox)) return null;
+    const vbW = asFinite(raw.viewBox.width, -1);
+    const vbH = asFinite(raw.viewBox.height, -1);
+    if (vbW < 0 || vbH < 0) return null;
+    return {
+      ...base,
+      kind: 'path',
+      viewBox: { width: vbW, height: vbH },
+      commands: raw.commands,
+      closed: Boolean(raw.closed),
+      fillRule: raw.fillRule === 'evenodd' ? 'evenodd' : 'nonzero',
+      fill:
+        isRecord(raw.fill) && raw.fill.kind === 'solid' && typeof raw.fill.color === 'string'
+          ? (raw.fill as unknown as Paint)
+          : null,
+    };
+  }
+
+  if (kind === 'shape') {
+    const shape =
+      raw.shape === 'ellipse' || raw.shape === 'polygon' || raw.shape === 'line'
+        ? raw.shape
+        : 'rect';
+    return {
+      ...base,
+      kind: 'shape',
+      shape,
+      cornerRadius:
+        typeof raw.cornerRadius === 'number' && Number.isFinite(raw.cornerRadius)
+          ? raw.cornerRadius
+          : undefined,
+      sides:
+        typeof raw.sides === 'number' && Number.isFinite(raw.sides)
+          ? raw.sides
+          : undefined,
+      fill:
+        isRecord(raw.fill) && raw.fill.kind === 'solid' && typeof raw.fill.color === 'string'
+          ? (raw.fill as unknown as Paint)
+          : null,
+    };
   }
 
   if (registry.has(kind) || isRecord(raw.data)) {
     const customNode: CustomNode = {
-      ...(raw as unknown as CustomNode),
+      ...base,
+      kind,
       data: isRecord(raw.data) ? raw.data : {},
     };
     return customNode;

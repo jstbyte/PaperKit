@@ -65,6 +65,12 @@ export class AssetStore {
     const id = input.id ?? this.generateId('img');
     const existing = this.entries.get(id);
     if (existing) {
+      if (existing.asset.kind !== 'image') {
+        throw new Error(`Asset ID "${id}" is already registered as ${existing.asset.kind}`);
+      }
+      if (existing.asset.bitmap !== input.bitmap) {
+        input.bitmap.close?.();
+      }
       existing.refCount++;
       return id;
     }
@@ -88,6 +94,9 @@ export class AssetStore {
     const id = input.id ?? this.generateId('mask');
     const existing = this.entries.get(id);
     if (existing) {
+      if (existing.asset.kind !== 'mask') {
+        throw new Error(`Asset ID "${id}" is already registered as ${existing.asset.kind}`);
+      }
       existing.refCount++;
       return id;
     }
@@ -197,12 +206,19 @@ export class AssetStore {
   clear(): void {
     const items = Array.from(this.entries.values());
     this.entries.clear();
+    const closed = new Set<BitmapLike>();
     for (const item of items) {
       if (item.asset.kind === 'image') {
-        item.asset.bitmap.close?.();
+        if (!closed.has(item.asset.bitmap)) {
+          closed.add(item.asset.bitmap);
+          item.asset.bitmap.close?.();
+        }
         if (item.asset.mipmaps) {
           for (const m of item.asset.mipmaps) {
-            m.close?.();
+            if (!closed.has(m)) {
+              closed.add(m);
+              m.close?.();
+            }
           }
         }
       }

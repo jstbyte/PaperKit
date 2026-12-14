@@ -40,7 +40,12 @@ export async function createAutoBackend(
       throw gpuError;
     }
     const gl = options.webgl();
-    await gl.init(options.canvas, assets, registry);
-    return gl;
+    try {
+      await gl.init(options.canvas, assets, registry);
+      return gl;
+    } catch (glError) {
+      gl.dispose();
+      throw glError;
+    }
   }
 }

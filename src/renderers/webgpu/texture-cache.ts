@@ -21,6 +21,8 @@ export class WebGPUTextureCache {
   private readonly images = new Map<AssetId, CachedTexture>();
   private readonly masks = new Map<AssetId, CachedTexture>();
   private readonly luts = new WeakMap<readonly FilterEffect[], GPUTexture>();
+  private readonly filterIds = new WeakMap<readonly FilterEffect[], number>();
+  private nextFilterSeq = 1;
   private readonly trackedLuts: GPUTexture[] = [];
   private readonly bindGroups = new Map<string, GPUBindGroup>();
 
@@ -99,7 +101,9 @@ export class WebGPUTextureCache {
   getMaskTexture(assets: AssetStore, maskId: AssetId | null): GPUTexture {
     if (!maskId) return this.defaultMaskTex;
     const asset = assets.getMask(maskId);
-    if (!asset) return this.defaultMaskTex;
+    if (!asset || asset.width <= 0 || asset.height <= 0 || asset.data.length === 0) {
+      return this.defaultMaskTex;
+    }
 
     const cached = this.masks.get(maskId);
     if (cached && cached.revision === asset.revision) {
@@ -136,6 +140,16 @@ export class WebGPUTextureCache {
     return tex;
   }
 
+  private getFilterKey(filters: readonly FilterEffect[]): number {
+    if (filters.length === 0) return 0;
+    let id = this.filterIds.get(filters);
+    if (id === undefined) {
+      id = this.nextFilterSeq++;
+      this.filterIds.set(filters, id);
+    }
+    return id;
+  }
+
   /** Get or create the texture `GPUBindGroup` for an `ImageNode` draw. */
   getImageBindGroup(
     layout: GPUBindGroupLayout,
@@ -147,16 +161,15 @@ export class WebGPUTextureCache {
   ): GPUBindGroup | null {
     const imgTex = this.getImageTexture(assets, imageId);
     if (!imgTex) return null;
+    const maskTex = this.getMaskTexture(assets, maskId);
     const imgRev = this.images.get(imageId)?.revision ?? 0;
     const maskRev = maskId ? (this.masks.get(maskId)?.revision ?? 0) : 0;
-    const key = `${imageId}:${imgRev}:${maskId ?? 'none'}:${maskRev}:${filters.length}`;
+    const filterKey = this.getFilterKey(filters);
+    const key = `${imageId}:${imgRev}:${maskId ?? 'none'}:${maskRev}:${filterKey}`;
 
-    if (filters.length === 0) {
-      const cached = this.bindGroups.get(key);
-      if (cached) return cached;
-    }
+    const cached = this.bindGroups.get(key);
+    if (cached) return cached;
 
-    const maskTex = this.getMaskTexture(assets, maskId);
     const lutTex = this.getLutTexture(filters);
     const bg = this.device.createBindGroup({
       layout,
@@ -167,9 +180,11 @@ export class WebGPUTextureCache {
         { binding: 3, resource: maskTex.createView() },
       ],
     });
-    if (filters.length === 0) {
-      this.bindGroups.set(key, bg);
+    if (this.bindGroups.size > 512) {
+      const oldest = this.bindGroups.keys().next().value;
+      if (oldest !== undefined) this.bindGroups.delete(oldest);
     }
+    this.bindGroups.set(key, bg);
     return bg;
   }
 

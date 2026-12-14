@@ -83,6 +83,7 @@ export class ViewportHost {
   private unsubscribers: Unsubscribe[] = [];
   private rafHandle: number | null = null;
   private microtaskScheduled = false;
+  private attachSeq = 0;
   private disposed = false;
 
   constructor(deps: {
@@ -110,11 +111,12 @@ export class ViewportHost {
     if (this.disposed) {
       throw new Error('Cannot attach renderer to disposed ViewportHost');
     }
+    const token = ++this.attachSeq;
     this.detach();
     this.dpr = Math.max(1, dpr);
     this.canvas = canvas;
     await backend.init(canvas, this.assets, this.registry);
-    if (this.disposed) {
+    if (this.disposed || token !== this.attachSeq) {
       backend.dispose();
       return;
     }

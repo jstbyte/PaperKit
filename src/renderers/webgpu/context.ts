@@ -37,11 +37,16 @@ export async function initWebGPUContext(
   }
 
   const format = gpu.getPreferredCanvasFormat();
-  context.configure({
-    device,
-    format,
-    alphaMode: 'premultiplied',
-  });
+  try {
+    context.configure({
+      device,
+      format,
+      alphaMode: 'premultiplied',
+    });
+  } catch (err) {
+    device.destroy();
+    throw err;
+  }
 
   if (options.onLost && device.lost) {
     void device.lost.then((info) => {

@@ -82,6 +82,14 @@ function drawNode2D(
 
   ctx.save();
   ctx.globalAlpha *= node.opacity;
+  if (node.blendMode !== 'normal') {
+    ctx.globalCompositeOperation =
+      node.blendMode === 'multiply'
+        ? 'multiply'
+        : node.blendMode === 'screen'
+          ? 'screen'
+          : 'overlay';
+  }
   const m = composeNodeMatrix(node);
   ctx.transform(m[0], m[1], m[2], m[3], m[4], m[5]);
 
@@ -105,7 +113,8 @@ function drawNode2D(
       const sy = Math.max(0, Math.round(img.crop.y * asset.height));
       const sw = Math.max(1, Math.round(img.crop.width * asset.width));
       const sh = Math.max(1, Math.round(img.crop.height * asset.height));
-      if (img.filters.length > 0) {
+      const mask = img.mask ? assets.getMask(img.mask.assetId) : undefined;
+      if (img.filters.length > 0 || (mask && mask.width > 0 && mask.height > 0)) {
         const scratch = new OffscreenCanvas(sw, sh);
         const sctx = scratch.getContext('2d');
         if (sctx) {
@@ -121,9 +130,23 @@ function drawNode2D(
             sh,
           );
           const data = sctx.getImageData(0, 0, sw, sh);
-          const lut = buildFilterLut(img.filters);
-          const { saturation } = extractColorAdjustParams(img.filters);
-          applyLutToRgba(data.data, lut, saturation);
+          if (img.filters.length > 0) {
+            const lut = buildFilterLut(img.filters);
+            const { saturation } = extractColorAdjustParams(img.filters);
+            applyLutToRgba(data.data, lut, saturation);
+          }
+          if (mask && mask.width > 0 && mask.height > 0 && mask.data.length > 0) {
+            for (let y = 0; y < sh; y++) {
+              const my = Math.min(mask.height - 1, Math.floor((y / sh) * mask.height));
+              for (let x = 0; x < sw; x++) {
+                const mx = Math.min(mask.width - 1, Math.floor((x / sw) * mask.width));
+                const rawM = mask.data[my * mask.width + mx] / 255;
+                const alpha = img.mask!.inverted ? 1 - rawM : rawM;
+                const idx = (y * sw + x) * 4 + 3;
+                data.data[idx] = Math.round(data.data[idx] * alpha);
+              }
+            }
+          }
           sctx.putImageData(data, 0, 0);
           ctx.drawImage(scratch, 0, 0, img.width, img.height);
         }
@@ -143,7 +166,10 @@ function drawNode2D(
     }
     if (img.stroke && img.stroke.width > 0) {
       applyStrokeStyle(ctx, img.stroke);
+      ctx.save();
+      ctx.globalAlpha *= img.stroke.opacity ?? 1;
       ctx.strokeRect(0, 0, img.width, img.height);
+      ctx.restore();
     }
     ctx.restore();
     return;
@@ -159,12 +185,18 @@ function drawNode2D(
       );
       replayPath2D(ctx, scaled, p.closed);
       if (p.fill) {
+        ctx.save();
+        ctx.globalAlpha *= p.fill.opacity ?? 1;
         ctx.fillStyle = p.fill.color;
         ctx.fill(p.fillRule);
+        ctx.restore();
       }
       if (p.stroke && p.stroke.width > 0) {
+        ctx.save();
+        ctx.globalAlpha *= p.stroke.opacity ?? 1;
         applyStrokeStyle(ctx, p.stroke);
         ctx.stroke();
+        ctx.restore();
       }
     }
     ctx.restore();
@@ -176,12 +208,18 @@ function drawNode2D(
     const cmds = shapeNodeToPathCommands(s);
     replayPath2D(ctx, cmds, s.shape !== 'line');
     if (s.shape !== 'line' && s.fill) {
+      ctx.save();
+      ctx.globalAlpha *= s.fill.opacity ?? 1;
       ctx.fillStyle = s.fill.color;
       ctx.fill('nonzero');
+      ctx.restore();
     }
     if (s.stroke && s.stroke.width > 0) {
+      ctx.save();
+      ctx.globalAlpha *= s.stroke.opacity ?? 1;
       applyStrokeStyle(ctx, s.stroke);
       ctx.stroke();
+      ctx.restore();
     }
     ctx.restore();
     return;

@@ -249,25 +249,25 @@ export class NodeTypeRegistry {
     return this.handlers.has(kind);
   }
 
-  /** Recursively collect all `AssetId`s referenced by `node` and any nested `GroupNode` children. */
+  /**
+   * Recursively collect all `AssetId` references across `node` and any nested
+   * `GroupNode` children (preserving per-leaf occurrence counts for CoW accounting).
+   */
   collectAssetIds(node: SceneNode): AssetId[] {
     const out: AssetId[] = [];
-    const seen = new Set<AssetId>();
 
     const visit = (n: SceneNode): void => {
       if (n.kind === 'group' && 'children' in n && Array.isArray(n.children)) {
         for (const child of n.children) {
           visit(child);
         }
+        return;
       }
       const handler = this.handlers.get(n.kind);
       const ids = handler?.collectAssetIds?.(n);
       if (ids) {
         for (const id of ids) {
-          if (!seen.has(id)) {
-            seen.add(id);
-            out.push(id);
-          }
+          out.push(id);
         }
       }
     };

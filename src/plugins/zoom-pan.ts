@@ -64,6 +64,13 @@ export function zoomPanPlugin(
 
         ctx.onDom(target, 'keydown', (ev) => {
           const ke = ev as KeyboardEvent;
+          const t = ke.target as { tagName?: string; isContentEditable?: boolean } | null;
+          if (
+            t &&
+            (t.isContentEditable || t.tagName === 'INPUT' || t.tagName === 'TEXTAREA')
+          ) {
+            return;
+          }
           if (ke.code === 'Space' && !spaceHeld) {
             spaceHeld = true;
             ctx.interaction.setCursor('grab');

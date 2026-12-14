@@ -248,4 +248,60 @@ describe('WebGLBackend', () => {
     expect(mock.deletedBuffers.length).toBeGreaterThan(0);
     expect(mock.deletedTextures.length).toBeGreaterThan(0);
   });
+
+  it('reuses transient buffers across 50 frames and resets WeakMaps on dispose/re-init (Critical #1 & #2)', async () => {
+    const mock = createMockWebGL2Context();
+    const assets = new AssetStore();
+    const registry = new NodeTypeRegistry();
+    const imgId = assets.registerImage({ bitmap: { width: 4, height: 4 } });
+    const imgNode = createDefaultImageNode(imgId, {
+      id: 'i1',
+      stroke: { color: '#000', width: 2 },
+    });
+    const rectNode = createDefaultShapeNode('rect', { id: 'r1', width: 50, height: 50 });
+
+    const backend = createWebGLBackend();
+    await backend.init(mock.canvas, assets, registry);
+
+    const frame: RenderFrame = {
+      doc: createDefaultDocumentState({ nodes: [imgNode, rectNode] }),
+      visibleNodes: [imgNode, rectNode],
+      viewport: {
+        zoom: 1,
+        panX: 0,
+        panY: 0,
+        matrix: [1, 0, 0, 1, 0, 0],
+        inverse: [1, 0, 0, 1, 0, 0],
+      },
+      width: 400,
+      height: 300,
+      dpr: 1,
+      overlaysBefore: [
+        { kind: 'line', space: 'canvas', x1: 0, y1: 0, x2: 100, y2: 100, stroke: '#2563eb' },
+      ],
+      overlaysAfter: [],
+      marqueeRect: null,
+      selectionOverlay: null,
+    };
+
+    backend.renderFrame(frame);
+    const buffersAfterFirst = mock.gl.createBuffer.mock.calls.length;
+    for (let i = 0; i < 50; i++) {
+      backend.renderFrame({
+        ...frame,
+        overlaysBefore: [
+          { kind: 'line', space: 'canvas', x1: i, y1: 0, x2: 100 + i, y2: 100, stroke: '#2563eb' },
+        ],
+      });
+    }
+    expect(mock.gl.createBuffer.mock.calls.length).toBe(buffersAfterFirst);
+
+    backend.dispose();
+    const callsBeforeReinit = mock.gl.createBuffer.mock.calls.length;
+    await backend.init(mock.canvas, assets, registry);
+    backend.renderFrame(frame);
+    expect(mock.gl.createBuffer.mock.calls.length).toBeGreaterThan(callsBeforeReinit + 4);
+    backend.dispose();
+    assets.clear();
+  });
 });
